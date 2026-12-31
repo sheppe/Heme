@@ -599,3 +599,33 @@ test "doc rejects degenerate boxes bad contents and bad resources" {
     assert attempt_font(mut d, 3u64, b"F1") is .Some(.InvalidResource { .. })
     assert d.page_resources(1u64)? is .None
 }
+
+/// Classic PDF whose page tree carries reversed-corner rectangles (P1-R19).
+priv fn build_reversed_box_pdf() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.filled(4u64, 0u64)
+
+    start_obj(mut out, mut offsets, 1u64)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 2u64)
+    out.push_str("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [300 400 0 0] /CropBox [200 150 100 50] >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 3u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R >>")
+    end_obj(mut out)
+
+    write_classic_xref(mut out, offsets, 3u64, 1u64)
+    out.into_vec()
+}
+
+test "doc normalizes reversed corner order rectangles" {
+    let d = open(build_reversed_box_pdf())?
+    let mb = d.page_box(0)?
+    assert mb.x0 == 0.0 && mb.y0 == 0.0 && mb.x1 == 300.0 && mb.y1 == 400.0
+    let cb = d.page_crop_box(0)?
+    assert cb.x0 == 100.0 && cb.y0 == 50.0 && cb.x1 == 200.0 && cb.y1 == 150.0
+}
