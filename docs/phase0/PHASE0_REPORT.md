@@ -2,7 +2,7 @@
 
 Date: 2026-12-31 (UTC) · Coordinator: Ipa · Phase: 0 (blocking gate)
 Scope: `docs/phase0/PLAN.md` (four probes, rulings R0-1..R0-6) · Settled commits: `b976f4d` (probe report + harness), `57c55eb` / `c1f611a` (log)
-Gate verdict: **PASS (coordinator)** — all four probes pass; independent `application-tester` verification/sign-off tracked in `docs/phase0/ACCEPTANCE.md`. Two bench/upload targets missed and recorded as FLAGs per R0-5 (owner call, not a probe failure). **Phase 1 must not start without explicit owner approval.**
+Gate verdict: **PASS — signed**. All four probes pass; independent `application-tester` verification on `29dd43a` signed in `docs/phase0/ACCEPTANCE.md` (commit `99598d6`, report `docs/phase0/reports/round1-application-tester-verification.md`): open P0/P1 = 0, open P2 = 2 (non-blocking). Two bench/upload targets missed and recorded as FLAGs per R0-5 (owner call, not probe failure). **Phase 1 must not start without explicit owner approval.**
 
 ## 1. Result at a glance
 
@@ -162,5 +162,5 @@ Context: (1) the small-fill path is per-call overhead-bound (single-rect GPU-les
 
 ## 9. Next steps
 
-1. `application-tester` verification round: re-run every `docs/phase0/ACCEPTANCE.md` row on the settled archive, update statuses, sign the attestation (or list defects).
-2. Owner gate decision: accept the two FLAGs in §7 and approve Phase 1 (PDF core renderer). No Phase 1 work starts before that.
+1. ✅ `application-tester` verification round complete — tables re-run independently on `29dd43a`, `ACCEPTANCE.md` signed (`99598d6`), open P0/P1 = 0, open P2 = 2 (P2-1: `Window.screenshot` returns false on this host → external `import` capture used; P2-2: upload probe logs `pixel_size=0x0` while the window is live → do not use `pixel_size` as a GPU-target check in Phase 2). Both P2s are carried into Phase 2 planning.
+2. **Owner gate decision (pending):** accept the two FLAGs in §7 and approve Phase 1 (PDF core renderer). No Phase 1 work starts before that.

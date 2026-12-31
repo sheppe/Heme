@@ -1,6 +1,6 @@
 # Phase 0 — Feasibility (blocking gate)
 
-**Status:** IN PROGRESS — started 2026-12-31. Owner approved `PLAN.md` v1.0 and **Phase 0 only**; Phase 1+ must not start without explicit owner approval.
+**Status:** COMPLETE — gate signed 2026-12-31 (tester attestation in `docs/phase0/ACCEPTANCE.md`, commit `99598d6`; gate report `docs/phase0/PHASE0_REPORT.md`). Owner approved `PLAN.md` v1.0 and **Phase 0 only**; Phase 1+ must not start without explicit owner approval (pending: owner decision on the two FLAGs + Phase 1 go/no-go).
 **Source of truth for scope:** `PLAN.md` §5 Phase 0, §6 verification, and the round-0 reports under `docs/plan/reports/`.
 
 ## Definition of done
