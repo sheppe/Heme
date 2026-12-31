@@ -70,4 +70,4 @@ Everything committed is synthetic: the 20 PDFs in `tests/fixtures/synthetic/` ar
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
