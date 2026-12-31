@@ -1,0 +1,163 @@
+namespace heme.dl
+
+priv fn decode_err(data: [u8]) -> Option<Error> {
+    try {
+        let _ = decode(data)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn sample_dl() -> DisplayList {
+    let media = Rect { x0: 0.0, y0: 0.0, x1: 200.0, y1: 150.0 }
+    let crop = Rect { x0: 0.0, y0: 0.0, x1: 200.0, y1: 150.0 }
+    let d = DisplayList.new(media, crop, 0u16)
+    d.skipped_ops = 2u64
+    d.unknown_ops = 3u64
+    d.malformed_ops = 1u64
+    d.ops.push(.Save)
+    d.ops.push(.MoveTo { x: 10.0, y: 20.0 })
+    d.ops.push(.LineTo { x: 30.0, y: 40.0 })
+    d.ops.push(.CurveTo { x1: 1.0, y1: 2.0, x2: 3.0, y2: 4.0, x3: 5.0, y3: 6.0 })
+    d.ops.push(.Rect { x: 0.0, y: 0.0, w: 200.0, h: 150.0 })
+    d.ops.push(.ClosePath)
+    d.ops.push(.Fill {
+        rule: .NonZero,
+        color: Color { r: 1.0, g: 0.0, b: 0.0 },
+        alpha: 1.0,
+        ctm: Matrix.identity(),
+        clip: .None,
+    })
+    d.ops.push(.Stroke {
+        color: Color { r: 0.0, g: 0.0, b: 0.0 },
+        alpha: 0.5,
+        style: StrokeStyle { width: 4.0, cap: .Round, join: .Bevel, miter: 10.0 },
+        ctm: Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 5.0, f: 7.0 },
+        clip: .Some(.EvenOdd),
+    })
+    d.ops.push(.FillStroke {
+        rule: .EvenOdd,
+        fill: Color { r: 0.25, g: 0.5, b: 0.75 },
+        fill_alpha: 0.25,
+        stroke: Color { r: 0.0, g: 0.0, b: 0.0 },
+        stroke_alpha: 1.0,
+        style: StrokeStyle.default(),
+        ctm: Matrix.identity(),
+        clip: .Some(.NonZero),
+    })
+    d.ops.push(.ClipOnly { rule: .EvenOdd, ctm: Matrix.identity() })
+    d.ops.push(.EndPath)
+    d.ops.push(.Restore)
+    d
+}
+
+test "display list matrix concatenation applies added first then current" {
+    let id = Matrix.identity()
+    assert Matrix.apply(id, 3.0, 4.0) == (3.0, 4.0)
+    let t = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 100.0, f: 50.0 }
+    let s = Matrix { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 }
+    let ts = Matrix.concat(t, s)
+    let p = Matrix.apply(ts, 1.0, 1.0)
+    assert p.0 == 102.0 && p.1 == 52.0
+    let a = Matrix.apply(ts, 0.0, 0.0)
+    assert a.0 == 100.0 && a.1 == 50.0
+    let rot = Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 10.0, f: 20.0 }
+    let rp = Matrix.apply(rot, 3.0, 4.0)
+    assert rp.0 == 6.0 && rp.1 == 23.0
+}
+
+test "display list matrix inverse round trips affine transforms" {
+    let m = Matrix { a: 2.0, b: 1.0, c: 0.5, d: 3.0, e: 7.0, f: -4.0 }
+    let inv = Matrix.invert(m)
+    if inv is .Some(i) {
+        let p = Matrix.apply(m, 5.0, -2.0)
+        let back = Matrix.apply(i, p.0, p.1)
+        assert (back.0 - 5.0) <= 1.0e-9 && (back.0 - 5.0) >= -1.0e-9
+        assert (back.1 + 2.0) <= 1.0e-9 && (back.1 + 2.0) >= -1.0e-9
+    } else {
+        assert false
+    }
+    let singular = Matrix { a: 1.0, b: 2.0, c: 2.0, d: 4.0, e: 0.0, f: 0.0 }
+    assert Matrix.invert(singular) is .None
+}
+
+test "display list rect intersection clamps to overlap" {
+    let a = Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 }
+    let b = Rect { x0: 20.0, y0: 30.0, x1: 80.0, y1: 90.0 }
+    let c = Rect.intersect(a, b)
+    assert c.x0 == 20.0 && c.y0 == 30.0 && c.x1 == 80.0 && c.y1 == 90.0
+    let d = Rect { x0: 200.0, y0: 200.0, x1: 300.0, y1: 300.0 }
+    let e = Rect.intersect(a, d)
+    assert e.width() == 0.0 && e.height() == 0.0
+    assert Matrix.has_non_finite(Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }) == false
+}
+
+test "display list encode is deterministic and round trips every op" {
+    let d = sample_dl()
+    let enc1 = encode(d)
+    let enc2 = encode(d)
+    assert enc1.len() == 592u64
+    assert std.bytes.eq(enc1, enc2)
+    let back = decode(enc1)?
+    assert back.version == DL_VERSION
+    assert back.ops.len() == d.ops.len()
+    assert back.skipped_ops == 2u64 && back.unknown_ops == 3u64 && back.malformed_ops == 1u64
+    assert back.media.x1 == 200.0 && back.media.y1 == 150.0
+    assert back.crop.x0 == 0.0 && back.crop.y1 == 150.0
+    assert back.rotate == 0u16
+    let enc3 = encode(back)
+    assert std.bytes.eq(enc1, enc3)
+    if back.ops.get_cloned(7) is .Some(op7) {
+        match op7 {
+            .Stroke { color, alpha, style, ctm, clip } => {
+                assert color.r == 0.0 && alpha == 0.5
+                assert style.width == 4.0 && style.cap == .Round && style.join == .Bevel
+                assert ctm.e == 5.0 && ctm.f == 7.0
+                assert clip == .Some(.EvenOdd)
+            },
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "display list golden serialization bytes are pinned" {
+    let enc = encode(sample_dl())
+    let hex = std.enc.hex_str(enc)
+    let expected = r"4845444c010000000000000000000000000000000000000000000000000069400000000000c062400000000000000000000000000000000000000000000069400000000000c0624000000200000000000000030000000000000001000000000000000c00000000000000010300000000000024400000000000003440040000000000003e40000000000000444005000000000000f03f00000000000000400000000000000840000000000000104000000000000014400000000000001840060000000000000000000000000000000000000000000069400000000000c06240070800000000000000f03f00000000000000000000000000000000000000000000f03f000000000000f03f00000000000000000000000000000000000000000000f03f000000000000000000000000000000000009000000000000000000000000000000000000000000000000000000000000e03f000000000000104001020000000000002440000000000000f03f00000000000000000000000000000000000000000000f03f00000000000014400000000000001c40020a01000000000000d03f000000000000e03f000000000000e83f000000000000d03f000000000000000000000000000000000000000000000000000000000000f03f000000000000f03f00000000000000002440000000000000f03f00000000000000000000000000000000000000000000f03f00000000000000000000000000000000010b01000000000000f03f00000000000000000000000000000000000000000000f03f000000000000000000000000000000000c02"
+    assert hex == expected
+    assert enc.len() == 592u64
+}
+
+test "display list decode rejects malformed input without trapping" {
+    assert decode_err(b"") is .Some(.Truncated { .. })
+    assert decode_err(b"NOPE") is .Some(.BadMagic)
+    let d = sample_dl()
+    let enc = encode(d)
+    let bad_ver = enc.clone()
+    bad_ver[4] = 2u8
+    assert decode_err(bad_ver) is .Some(.UnsupportedVersion { .. })
+    let bad_tag = enc.clone()
+    bad_tag[106] = 99u8
+    assert decode_err(bad_tag) is .Some(.BadTag { .. })
+    let bad_enum = enc.clone()
+    bad_enum[225] = 7u8
+    assert decode_err(bad_enum) is .Some(.BadEnum { .. })
+    let trailing = enc.clone()
+    trailing.push(0u8)
+    assert decode_err(trailing) is .Some(.TrailingBytes { .. })
+    let short: [u8] = enc[0..(enc.len() - 1u64)]
+    assert decode_err(short) is .Some(.Truncated { .. })
+    assert format_error(.BadMagic).contains("magic")
+}
+
+test "display list empty list round trips with defaults" {
+    let r = Rect { x0: 0.0, y0: 0.0, x1: 10.0, y1: 20.0 }
+    let d = DisplayList.new(r, r, 90u16)
+    assert d.version == DL_VERSION && d.ops.len() == 0u64
+    assert d.skipped_ops == 0u64 && d.unknown_ops == 0u64 && d.malformed_ops == 0u64
+    let enc = encode(d)
+    let back = decode(enc)?
+    assert back.ops.len() == 0u64 && back.rotate == 90u16
+    assert back.media.x1 == 10.0 && back.media.y1 == 20.0
+}
