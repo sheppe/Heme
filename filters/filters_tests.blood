@@ -1,0 +1,430 @@
+namespace heme.filters
+
+const LZW_TEXT_HEX: str = "801509e422293ca44e2795205048342e0b0784c040"
+const LZW_TEXT_NOCLEAR_HEX: str = "2a13c8445279489c4f2a40a090685c160f098080"
+const LZW_600_EC1_HEX: str = """
+    800004a4a37a5172de020a49c734c2f5c40816948ee9c60b9818312b1ed40c5750406a5a3fa9192ee0a0e4bc8354335e
+    4181e9890eac68bd838413322d60d57d0808a6a47ad1b2fe12124dc935c3740428269c92ebc7081858513b26d80e5050
+    c0aa7a4fb11d20e1a164fca3643b424382ea094ecc788587861432ada0f50d100ca8a57b51f21e221a51cb36c3f44448
+    36a496edc0089898714b2edc00515140ea9a5fb90122e2a1e53cc37403464583ea898eec088d8b8815332de0151d1810
+    aaa67bd0323e322255cd37c074846846ac9aefc10918d8915b36e044a3825574df84938e8995f38e20523c27584e78b9
+    58f8a1633ae3c5a4029594ef9297908a9673ce5862442b5a4f79999918b16b3ee746a482d5b4ffa09ba0cde01d20e486
+    9c403a9e3b22873016ab0f48d9d407aba3f24477026b2104949e40bad6432607b036b91149b9f40faf24727c7f046c01
+    24a280413b0e4b29803056c7134a981417b2a4f2b407066ce144b08241bb46532d00b076d5154b78341fb62572ec0f08
+    6dc164be84423b7e5b30813096e2974c585427b965f324170a6e8984cc8642bbae633401b0b6ee994d38742fbc66735c
+    1f0c6f49a4da88433bde6b378230d6fa9b4e1a0a83b928621ce7a268abaa8d238eda4291bc294254f3a5e98bda9b270f
+    9a7a9fbf2a228cff296a6c06a92a9042b2adc1ab02c5092ceb4c2eb72e10e2eabbc42be2fd13306c2c56c531918322c9
+    c6acc202
+    """
+const LZW_600_EC0_HEX: str = """
+    800004a4a37a5172de020a49c734c2f5c40816948ee9c60b9818312b1ed40c5750406a5a3fa9192ee0a0e4bc8354335e
+    4181e9890eac68bd838413322d60d57d0808a6a47ad1b2fe12124dc935c3740428269c92ebc7081858513b26d80e5050
+    c0aa7a4fb11d20e1a164fca3643b424382ea094ecc788587861432ada0f50d100ca8a57b51f21e221a51cb36c3f44448
+    36a496edc0089898714b2edc00515140ea9a5fb90122e2a1e53cc37403464583ea898eec088d8b8815332de0151d1810
+    aaa67bd0323e322255cd37c074846846ac9aefc10918d8915b36e044a3825574df84938e8995f38e20523c27584e78b9
+    58f8a1633ae3c5a4029594ef9297908a9673ce5862442b5a4f79999918b16b3ee746a482d5b4ffa09ba0cde01d20e50d
+    3880753c76450e602d561e91b3a80f5747e488ee04d64209293c8175ac864c0f606d72229373e81f5e48e4f8fe08d802
+    49450082761c96530060ad8e269530282f6549e5680e0cd9c289610483768ca65a0160edaa2a96f0683f6c4ae5d81e10
+    db82c97d088476fcb66102612dc52e98b0a84f72cbe6482e14dd1309990c85775cc66803616ddd329a70e85f78cce6b8
+    3e18de9349b5108677bcd66f0461adf5369c3415077250c439cf44d157551a471db48523785284a9e74bd317b5364e1f
+    34f53f7e544519fe52d4d80d52552085655b8356058a1259d6985d6e5c21c5d5778857c5fa2660d858ad8a6323064593
+    8d598404
+    """
+const JPEG_RED_HEX: str = """
+    ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07
+    0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb0043010304
+    0405040509050509140d0b0d141414141414141414141414141414141414141414141414141414141414141414141414
+    1414141414141414141414141414ffc00011080002000203012200021101031101ffc4001f0000010501010101010100
+    000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221
+    31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a
+    434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899
+    9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1
+    f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100
+    020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015
+    6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869
+    6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4
+    c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f9
+    d28a28afc30ff54cffd9
+    """
+
+priv fn unhex(s: str) -> Vec<u8> fails { Error } {
+    decode_ascii_hex(s, 10_000_000u64)?
+}
+
+priv fn attempt_hex(raw: [u8], limit: u64) -> Option<Error> {
+    try {
+        let _ = decode_ascii_hex(raw, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_ascii85(raw: [u8], limit: u64) -> Option<Error> {
+    try {
+        let _ = decode_ascii85(raw, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_run_length(raw: [u8], limit: u64) -> Option<Error> {
+    try {
+        let _ = decode_run_length(raw, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_lzw(raw: [u8], early: bool, limit: u64) -> Option<Error> {
+    try {
+        let _ = decode_lzw(raw, early, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_predictor(p: PredictorParms, data: [u8], limit: u64) -> Option<Error> {
+    try {
+        let _ = apply_predictor(p, data, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_flate(raw: [u8], limit: u64) -> Option<Error> {
+    try {
+        let _ = decode_flate(raw, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_chain(stages: [Stage], raw: [u8], limit: u64) -> Option<Error> {
+    try {
+        let _ = decode_chain(stages, raw, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_dct(raw: [u8], scale: u32) -> Option<Error> {
+    try {
+        let _ = decode_dct(raw, scale)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_scan(content: [u8], after_id: u64) -> Option<Error> {
+    try {
+        let _ = scan_inline_image(content, after_id)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_scan_len(content: [u8], after_id: u64, len: u64) -> Option<Error> {
+    try {
+        let _ = scan_inline_image_known_length(content, after_id, len)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "ascii hex decodes even odd and whitespace forms" {
+    let plain = decode_ascii_hex(b"48656c6c6f>", 100u64)?
+    assert std.bytes.eq(plain, b"Hello")
+    let odd = decode_ascii_hex(b"41 4>", 100u64)?
+    assert odd.len() == 2u64 && odd[0] == 0x41u8 && odd[1] == 0x40u8
+    let spaced = decode_ascii_hex(b"48 65\n6c\t6c 6f>", 100u64)?
+    assert std.bytes.eq(spaced, b"Hello")
+    let eof_end = decode_ascii_hex(b"4849", 100u64)?
+    assert std.bytes.eq(eof_end, b"HI")
+    let empty = decode_ascii_hex(b">", 100u64)?
+    assert empty.len() == 0u64
+}
+
+test "ascii hex rejects bad digits and limit overflow" {
+    assert attempt_hex(b"4G>", 100u64) is .Some(.BadHexDigit { .. })
+    assert attempt_hex(b"4142>", 1u64) is .Some(.LimitExceeded { .. })
+}
+
+test "ascii85 decodes groups z shorthand and partial finals" {
+    let hello = decode_ascii85(b"87cURDZ~>", 100u64)?
+    assert std.bytes.eq(hello, b"Hello")
+    let zeros = decode_ascii85(b"z~>", 100u64)?
+    assert zeros.len() == 4u64 && zeros[0] == 0u8 && zeros[3] == 0u8
+    let mixed = decode_ascii85(b"87cURDZBb;!-`@%Ch*~>", 100u64)?
+    assert std.bytes.eq(mixed, b"Hello\x00\x00\x00\x00world")
+    let three = decode_ascii85(b"@:E^~>", 100u64)?
+    assert std.bytes.eq(three, b"abc")
+    let two = decode_ascii85(b"@:B~>", 100u64)?
+    assert std.bytes.eq(two, b"ab")
+    let four = decode_ascii85(b"@:E_W~>", 100u64)?
+    assert std.bytes.eq(four, b"abcd")
+    let five = decode_ascii85(b"@:E_WAH~>", 100u64)?
+    assert std.bytes.eq(five, b"abcde")
+    let spaced = decode_ascii85(b"87cU\nRDZ\t~>", 100u64)?
+    assert std.bytes.eq(spaced, b"Hello")
+    let trailing = decode_ascii85(b"87cURDZ~>ignored junk", 100u64)?
+    assert std.bytes.eq(trailing, b"Hello")
+}
+
+test "ascii85 rejects bad input and missing terminator" {
+    assert attempt_ascii85(b"87cURDZ", 100u64) is .Some(.MissingEod { .. })
+    assert attempt_ascii85(b"87cU\x7f~>", 100u64) is .Some(.BadAscii85 { .. })
+    assert attempt_ascii85(b"8~>", 100u64) is .Some(.BadAscii85 { .. })
+    assert attempt_ascii85(b"8z~>", 100u64) is .Some(.BadAscii85 { .. })
+    assert attempt_ascii85(b"87cUR~", 100u64) is .Some(.BadAscii85 { .. })
+    assert attempt_ascii85(b"z~>", 2u64) is .Some(.LimitExceeded { .. })
+}
+
+test "run length decodes literal and repeat runs" {
+    let lit = decode_run_length(b"\x02abc\x80", 100u64)?
+    assert std.bytes.eq(lit, b"abc")
+    let combo = decode_run_length(b"\x02abc\xfeZ\x80", 100u64)?
+    assert std.bytes.eq(combo, b"abcZZZ")
+    let rep = decode_run_length(b"\xffx\x80", 10u64)?
+    assert rep.len() == 2u64 && rep[0] == 'x' && rep[1] == 'x'
+    let big = decode_run_length(b"\x81y\x80", 1000u64)?
+    assert big.len() == 128u64 && big[127] == 'y'
+    let empty = decode_run_length(b"\x80", 10u64)?
+    assert empty.len() == 0u64
+}
+
+test "run length rejects truncation missing eod and limit overflow" {
+    assert attempt_run_length(b"\x05ab", 100u64) is .Some(.Truncated { .. })
+    assert attempt_run_length(b"\x02abc", 100u64) is .Some(.MissingEod { .. })
+    assert attempt_run_length(b"\xff", 100u64) is .Some(.Truncated { .. })
+    assert attempt_run_length(b"\x02abc\x80", 2u64) is .Some(.LimitExceeded { .. })
+}
+
+test "lzw decodes known text vectors with and without clear" {
+    let enc = unhex(LZW_TEXT_HEX)?
+    let out = decode_lzw(enc, true, 1000u64)?
+    assert std.bytes.eq(out, b"TOBEORNOTTOBEORTOBEORNOT")
+    let enc2 = unhex(LZW_TEXT_NOCLEAR_HEX)?
+    let out2 = decode_lzw(enc2, true, 1000u64)?
+    assert std.bytes.eq(out2, b"TOBEORNOTTOBEORTOBEORNOT")
+}
+
+test "lzw early change flag selects the width transition" {
+    let expected: Vec<u8> = Vec.with_capacity(600u64)
+    for i in 0u64..600u64 {
+        expected.push(((i * 37u64 + i / 7u64) & 255u64).to_u8())
+    }
+    let ec1 = unhex(LZW_600_EC1_HEX)?
+    let out1 = decode_lzw(ec1, true, 10_000u64)?
+    assert out1.len() == 600u64
+    assert std.bytes.eq(out1, expected)
+    let ec0 = unhex(LZW_600_EC0_HEX)?
+    let out0 = decode_lzw(ec0, false, 10_000u64)?
+    assert out0.len() == 600u64
+    assert std.bytes.eq(out0, expected)
+    assert attempt_lzw(ec0, true, 10_000u64) is .Some(.BadLzw { .. })
+}
+
+test "lzw rejects garbage truncated and oversized output" {
+    assert attempt_lzw(b"\xff\xff\xff", true, 1000u64) is .Some(.BadLzw { .. })
+    assert attempt_lzw(b"\x80", true, 1000u64) is .Some(.Truncated { .. })
+    assert attempt_lzw(b"\x30\x80", true, 1000u64) is .Some(.Truncated { .. })
+    let enc = unhex(LZW_TEXT_HEX)?
+    assert attempt_lzw(enc, true, 5u64) is .Some(.LimitExceeded { .. })
+}
+
+test "png predictor vectors decode for filters ten through fifteen" {
+    let expected = unhex("0a141e280c11161b")?
+    let v10 = unhex("000a141e28000c11161b")?
+    let v11 = unhex("010a0a0a0a010c050505")?
+    let v12 = unhex("020a141e280202fdf8f3")?
+    let v13 = unhex("030a0f1419030701fffc")?
+    let v14 = unhex("040a0a0a0a0402fdf8fd")?
+    let p10 = PredictorParms { predictor: 10u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    let p11 = PredictorParms { predictor: 11u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    let p12 = PredictorParms { predictor: 12u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    let p13 = PredictorParms { predictor: 13u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    let p14 = PredictorParms { predictor: 14u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    assert std.bytes.eq(apply_predictor(p10, v10, 100u64)?, expected)
+    assert std.bytes.eq(apply_predictor(p11, v11, 100u64)?, expected)
+    assert std.bytes.eq(apply_predictor(p12, v12, 100u64)?, expected)
+    assert std.bytes.eq(apply_predictor(p13, v13, 100u64)?, expected)
+    assert std.bytes.eq(apply_predictor(p14, v14, 100u64)?, expected)
+    let mixed = unhex("010a0a0a0a0202fdf8f3")?
+    let p15 = PredictorParms { predictor: 15u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    assert std.bytes.eq(apply_predictor(p15, mixed, 100u64)?, expected)
+}
+
+test "png predictor sub respects multi byte pixels" {
+    let enc = unhex("010a141e050505")?
+    let p = PredictorParms { predictor: 11u64, colors: 3u64, bits_per_component: 8u64, columns: 2u64 }
+    let out = apply_predictor(p, enc, 100u64)?
+    assert std.bytes.eq(out, unhex("0a141e0f1923")?)
+}
+
+test "tiff predictor two accumulates per component" {
+    let enc = unhex("0a141e0505050b151f050505")?
+    let p = PredictorParms { predictor: 2u64, colors: 3u64, bits_per_component: 8u64, columns: 2u64 }
+    let out = apply_predictor(p, enc, 100u64)?
+    assert std.bytes.eq(out, unhex("0a141e0f19230b151f101a24")?)
+    let enc1 = unhex("0a05050505")?
+    let p1 = PredictorParms { predictor: 2u64, colors: 1u64, bits_per_component: 8u64, columns: 5u64 }
+    assert std.bytes.eq(apply_predictor(p1, enc1, 100u64)?, unhex("0a0f14191e")?)
+}
+
+test "predictors reject bad parameters data and limits" {
+    let p9 = PredictorParms { predictor: 9u64 }
+    assert attempt_predictor(p9, b"\x00", 100u64) is .Some(.UnsupportedPredictor { .. })
+    let bad_colors = PredictorParms { predictor: 10u64, colors: 0u64 }
+    assert attempt_predictor(bad_colors, b"\x00", 100u64) is .Some(.BadPredictorParams { .. })
+    let bad_bpc = PredictorParms { predictor: 12u64, bits_per_component: 3u64 }
+    assert attempt_predictor(bad_bpc, b"\x00", 100u64) is .Some(.BadPredictorParams { .. })
+    let bad_columns = PredictorParms { predictor: 12u64, columns: 0u64 }
+    assert attempt_predictor(bad_columns, b"\x00", 100u64) is .Some(.BadPredictorParams { .. })
+    let p12 = PredictorParms { predictor: 12u64, columns: 4u64 }
+    assert attempt_predictor(p12, b"\x00\x01", 100u64) is .Some(.BadPredictorData { .. })
+    let p15 = PredictorParms { predictor: 15u64, columns: 4u64 }
+    assert attempt_predictor(p15, b"\x05abcd", 100u64) is .Some(.BadPredictorData { .. })
+    let tiff_bpc = PredictorParms { predictor: 2u64, bits_per_component: 4u64, columns: 4u64 }
+    assert attempt_predictor(tiff_bpc, b"\x00\x00", 100u64) is .Some(.BadPredictorParams { .. })
+    let p10 = PredictorParms { predictor: 10u64, columns: 4u64 }
+    assert attempt_predictor(p10, b"\x00abcd", 3u64) is .Some(.LimitExceeded { .. })
+}
+
+test "flate decodes zlib bytes and rejects bad data" {
+    let raw = unhex("789c730a51d0773354303452084953700de102001e02037d")?
+    let out = decode_flate(raw, 1000u64)?
+    assert std.bytes.eq(out, b"BT /F1 12 Tf ET\n")
+    assert attempt_flate(b"\x00\x01\x02\x03", 1000u64) is .Some(.BadFlate { .. })
+    let short: [u8] = raw[0..raw.len() - 4u64]
+    assert attempt_flate(short, 1000u64) is .Some(.Truncated { .. })
+    assert attempt_flate(raw, 4u64) is .Some(.LimitExceeded { .. })
+    assert attempt_flate(b"", 10u64) is .Some(.Truncated { .. })
+}
+
+test "filter chain composes ascii hex run length and predictors" {
+    let p0 = PredictorParms {}
+    let s0 = Stage { kind: .AsciiHex, parms: p0 }
+    let s1 = Stage { kind: .RunLength, parms: p0 }
+    let stages: Vec<Stage> = [s0, s1]
+    let out = decode_chain(stages, b"0448656c6c6f80", 1000u64)?
+    assert std.bytes.eq(out, b"Hello")
+
+    let z = unhex("789c63e01291d360e01114930600037000b3")?
+    let p_png = PredictorParms { predictor: 10u64, colors: 1u64, bits_per_component: 8u64, columns: 4u64 }
+    let f = Stage { kind: .Flate, parms: p_png }
+    let stages2: Vec<Stage> = [f]
+    let out2 = decode_chain(stages2, z, 1000u64)?
+    assert std.bytes.eq(out2, unhex("0a141e280c11161b")?)
+
+    let z_hello = unhex("789c730a51d0773354303452084953700de102001e02037d")?
+    let a85 = decode_ascii85(b"Garg^;:'MC<%p.,#Y@s6%H.?g*WcFl~>", 1000u64)?
+    assert std.bytes.eq(a85, z_hello)
+    let a = Stage { kind: .Ascii85, parms: p0 }
+    let fl = Stage { kind: .Flate, parms: p0 }
+    let stages3: Vec<Stage> = [a, fl]
+    let out3 = decode_chain(stages3, b"Garg^;:'MC<%p.,#Y@s6%H.?g*WcFl~>", 1000u64)?
+    assert std.bytes.eq(out3, b"BT /F1 12 Tf ET\n")
+}
+
+test "filter chain rejects empty overlong and unsupported stages" {
+    let p = PredictorParms {}
+    let bad = Stage { kind: .Ccitt, parms: p }
+    let stages: Vec<Stage> = [bad]
+    assert attempt_chain(stages, b"abc", 100u64) is .Some(.UnsupportedFilter { .. })
+    let too_many: Vec<Stage> = []
+    for _ in 0u64..9u64 {
+        too_many.push(Stage { kind: .AsciiHex, parms: p })
+    }
+    assert attempt_chain(too_many, b">", 100u64) is .Some(.TooManyFilters { .. })
+    let none: Vec<Stage> = []
+    let raw_out = decode_chain(none, b"raw", 100u64)?
+    assert std.bytes.eq(raw_out, b"raw")
+    let none2: Vec<Stage> = []
+    assert attempt_chain(none2, b"raw", 2u64) is .Some(.LimitExceeded { .. })
+}
+
+test "dct bridge decodes a tiny jpeg to rgba" {
+    let jpeg = unhex(JPEG_RED_HEX)?
+    let img = decode_dct(jpeg, 8u32)?
+    assert img.width == 2u32 && img.height == 2u32
+    assert img.pixels.len() == 16u64
+    assert img.pixels[0] > 200u8 && img.pixels[1] < 60u8 && img.pixels[2] < 60u8
+    assert img.pixels[3] == 255u8
+    assert attempt_dct(jpeg, 3u32) is .Some(.DctScale { .. })
+    assert attempt_dct(b"\xff\xd8\xff", 8u32) is .Some(.Dct { .. })
+    assert attempt_dct(b"abc", 8u32) is .Some(.Dct { .. })
+}
+
+test "inline scanner returns payload range and next position" {
+    let content = std.bytes.Bytes.new()
+    content.push_str("q BI /W 1 /H 1 /BPC 8 /CS /G ")
+    let id_at = content.len()
+    content.push_str("ID ")
+    let after_id = id_at + 2u64
+    content.push_byte(0x00u8)
+    content.push_str(" EI Q")
+    let bytes = content.into_vec()
+    let r = scan_inline_image(bytes, after_id)?
+    assert r.payload_start == after_id + 1u64
+    assert r.payload_end == r.payload_start + 1u64
+    assert bytes[r.payload_start] == 0x00u8
+    assert r.next_pos == bytes.len() - 2u64
+    assert r.next_pos == r.payload_end + 3u64
+}
+
+test "inline scanner skips embedded ei bytes inside payload" {
+    let content = std.bytes.Bytes.new()
+    content.push_str("BI /W 1 /H 1 ID")
+    let after_id = content.len()
+    content.push_byte(32u8)
+    let payload_start = after_id + 1u64
+    content.push_byte(0x45u8)
+    content.push_byte(0x49u8)
+    content.push_byte(0x20u8)
+    content.push_byte(0x45u8)
+    content.push_byte(0x49u8)
+    content.push_byte(0x20u8)
+    content.push_byte(0x01u8)
+    content.push_byte(0x02u8)
+    content.push_str(" EI Q")
+    let bytes = content.into_vec()
+    let r = scan_inline_image(bytes, after_id)?
+    assert r.payload_start == payload_start
+    assert r.payload_end == r.payload_start + 8u64
+    assert bytes[r.payload_start] == 0x45u8 && bytes[r.payload_start + 1u64] == 0x49u8
+    assert r.next_pos + 2u64 == bytes.len()
+}
+
+test "inline scanner handles crlf separator and rejects missing ei" {
+    let content = std.bytes.Bytes.new()
+    content.push_str("ID")
+    let after_id = content.len()
+    content.push_byte(13u8)
+    content.push_byte(10u8)
+    content.push_byte(0x7Fu8)
+    content.push_str(" EI")
+    let bytes = content.into_vec()
+    let r = scan_inline_image(bytes, after_id)?
+    assert r.payload_start == after_id + 2u64
+    assert r.payload_end == r.payload_start + 1u64
+    assert bytes[r.payload_start] == 0x7Fu8
+    assert r.next_pos == bytes.len()
+    assert attempt_scan(b"ID \x00\x01", 2u64) is .Some(.BadInline { .. })
+    assert attempt_scan(b"ID", 10u64) is .Some(.BadInline { .. })
+    assert attempt_scan(b"ID data EIX", 2u64) is .Some(.BadInline { .. })
+}
+
+test "inline scanner known length uses exact payload size" {
+    let content = std.bytes.Bytes.new()
+    content.push_str("ID")
+    let after_id = content.len()
+    content.push_byte(32u8)
+    content.push_byte(1u8)
+    content.push_byte(2u8)
+    content.push_byte(3u8)
+    content.push_byte(4u8)
+    content.push_str(" EI Q")
+    let bytes = content.into_vec()
+    let r = scan_inline_image_known_length(bytes, after_id, 4u64)?
+    assert r.payload_start == after_id + 1u64
+    assert r.payload_end == r.payload_start + 4u64
+    assert r.next_pos + 2u64 == bytes.len()
+    assert attempt_scan_len(bytes, after_id, 5u64) is .Some(.BadInline { .. })
+}
+
+test "filter error formatting includes context" {
+    let msg = format_error(.Truncated { at: 12u64 })
+    assert msg.contains("12")
+    let msg2 = format_error(.UnsupportedFilter { kind: .Ccitt })
+    assert msg2.contains("Ccitt")
+}
