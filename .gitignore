@@ -4,3 +4,5 @@
 /private/
 /.corpus-cache/
 /.planlogs/
+__pycache__/
+*.pyc
