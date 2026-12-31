@@ -58,6 +58,12 @@ Per WP: **engineer brief** (resume of the persistent session) + **tester accepta
 - **P1-R10** — Scope fence: annotations, editing, forms, search, text selection, dashes, blend modes, CCITT/JBIG2/JPEG 2000, encryption, base-14 fallback, rotation of page content beyond `/Rotate`, and the Phase 2 viewer (`view/`, window loop) are **out of scope** in Phase 1. `ui` is used only in Phase 2; Phase 1 is headless (tests + CLI).
 - **P1-R11** — Blood discipline: `blood check`/`lint`/`test` green at every WP commit; stay inside Blood's idioms from the `blood` skill (no `let mut`, owned `Vec<u8>` boundaries, `fails`/`needs`/`provide`, `get_view`/`get_cloned`, `[u8]` for PDF bytes, no `String`/`as`/`::`, no `/* */`); `blood show --docs SYM` when unsure of a signature. Prefer the `pdf` package's parser helpers; adapt/vendor `svg` rasterizer helpers inside `raster/` with MIT attribution where the public API is short (D6).
 - **P1-R12** — Commit craft: explicit paths (never `git add -A`), incremental commits, retry on `.git/index.lock`; never commit scratch, binaries, `.corpus-cache/`, `out/`, or `__pycache__`; `git ls-files '*.pdf'` stays limited to `tests/fixtures/**`.
+- **P1-R13** — `blood-lint.json` at the repo root may allow **only** `unwired_export` (public module APIs tested before their wiring lands in later WPs); any other allowance needs a ruling.
+- **P1-R14** — Page `/Rotate` maps to the nearest multiple of 90; output is always one of 0/90/180/270 (e.g. −90→270, 450→90, 360→0, 45→90).
+- **P1-R15** — CropBox defaults to MediaBox; an explicit CropBox is returned as-is in `doc` (rendering WPs must intersect CropBox with MediaBox when building the page transform).
+- **P1-R16** — `/Contents` array streams are joined with one `\n` between streams; cumulative content limit 134,217,728 bytes; over-limit → `fails`.
+- **P1-R17** — Missing MediaBox → `MissingMediaBox`; degenerate/reversed-normalizing boxes → `InvalidBox`; both are `fails` values, never traps.
+- **P1-R18** — Inline-image scanner: `scan_inline_image` (whitespace-delimited `EI` + token-continuation check) and `scan_inline_image_known_length` (whitespace then `EI`); the content tokenizer uses the known-length variant when the inline dict carries a length (`/L`, `/Length`), otherwise the heuristic; inherent ambiguity of embedded ` EI ` text is documented.
 
 ## Verification commands (gate)
 
