@@ -179,7 +179,7 @@ Order: 1.1a → 1.1b → 1.1c → 1.2a → 1.2b → 1.3a → 1.3b → 1.4 → 1.
 |---|---|---|
 | **1.1a** | `doc` + `filters`: xref/objstm/page tree, inherited boxes/rotate, content-stream assembly, ASCII85/RunLength/LZW, DCT→`image.jpeg_decode`, predictor hooks, inline-image byte scanner | `blood test` on synthetic PDFs: boxes/rotate/resources/stream decoding for every corpus-profile filter; every failure is a `fails` value, never a trap |
 | **1.1b** | `content` tokenizer + operator table | tokenizer round-trips a synthetic stream of every Tier-1 operator + inline image; unknown operators yield a recorded token, not an error |
-| **1.1c** | synthetic fixture generator (`tools/fixtures` + committed `tests/fixtures/synthetic/*.pdf` + `expected/*.json`) | fixture suite covers the 21 feature groups in the tester report; byte-identical `--check`; `git ls-files '*.pdf'` only `tests/fixtures/**` |
+| **1.1c** | synthetic fixture generator (`tools/fixtures` + committed `tests/fixtures/synthetic/*.pdf` + `expected/*.json` + `tools/check_fixtures.py`) | fixture suite covers the **20** named feature groups in the tester report §2; byte-identical `--check`; `git ls-files '*.pdf'` only `tests/fixtures/**` |
 | **1.2a** | `interp` state machine: q/Q/cm, paths, paint ops, colours, clip W/W*, ExtGState (alpha, line state), Forms, display-list builder (`dl` frozen + golden serialization) | display list for fixture pages is byte-identical on re-run; every op maps 1:1 to a test assertion |
 | **1.2b** | text state: BT/ET/Tf/Tm/Td/TD/T*/TL/Tc/Tw/Tz/Ts/Tr/Tj/TJ/'/`"` | glyph runs emitted with positions for Type 3 / simple TrueType / CID fixtures; clips carried on the run |
 | **1.3a** | `raster` core: tile surface, clip stack (rect clip + coverage masks), alpha, strokes (`expand_stroke`), premultiplied output, `canvas_into_surface` | pixel probes: fills, strokes, even-odd, rect clip, path clip, soft-mask alpha within tolerance |
@@ -235,7 +235,7 @@ README, user guide, CLI reference, CHANGELOG (technical-writer); LICENSE; releas
 
 CI pipeline: `blood check` → `blood lint` → `blood test` → build → `gen.py --check` → `check_fixtures.py` → `tools/check_release.sh`. `tools/corpus/` refuses to run when `CI=true` without a local override.
 
-### 6.2 Synthetic fixtures (21 feature groups; full table in the tester report §2)
+### 6.2 Synthetic fixtures (20 named feature groups; full table in the tester report §2)
 
 `paths-basic`, `clips`, `colour-alpha`, `images-flate-rgb`, `images-1bit`, `images-dct`, `images-inline`, `text-type3`, `text-truetype-simple`, `text-cid`, `text-cff`, `text-state`, `patterns-tiling`, `patterns-shading`, `softmask-luminosity`, `transparency-group`, `forms-xobject`, `filters-decoders`, `page-boxes-robust`, `scroll-120p` (+ goldens). Generated deterministically by `tools/fixtures/gen.py` (stdlib Python; fixed byte blobs, dedicated CC0 4-glyph TTF, tiny JPEG, compressed streams so `--check` is byte-identical); default page 200×150 pt → 200×150 px at 72 dpi; probes ≥2 px inside flat interiors. `heme render` must accept `-o out.ppm` (binary P6) as well as PNG — needed for literal same-format comparison and timing (owner decision D10).
 
