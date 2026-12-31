@@ -285,7 +285,7 @@ test "interpreter maps fill stroke fillstroke close and end path variants" {
 }
 
 test "interpreter applies all device colour operators including G and K" {
-    // g / G
+    // g / G grey fill/stroke (gray DeviceGray space below); colorspace selection follows
     let g_dl = content_dl(b"0.5 g 0 0 5 5 re f", b"")?
     if g_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
         assert color.r == 0.5 && color.g == 0.5 && color.b == 0.5
@@ -337,7 +337,8 @@ test "interpreter applies all device colour operators including G and K" {
     } else {
         assert false
     }
-    let sc_dl = content_dl(b"/RGB cs 1 0 0 sc 0 0 5 5 re f /G CS 0.5 SC 0 0 5 5 re S", b"")?
+    let sc_dl = content_dl(b"/RGB cs 1 0 0 sc 0 0 5 5 re f /DeviceGray CS 0.5 SC 0 0 5 5 re S /G cs 0.25 sc 0 0 5 5 re f /CMYK CS 0 1 1 0 SCN 0 0 5 5 re S", b"")?
+    assert sc_dl.skipped_ops == 0u64 && sc_dl.malformed_ops == 0u64
     if sc_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
         assert color.r == 1.0 && color.g == 0.0 && color.b == 0.0
     } else {
@@ -345,6 +346,16 @@ test "interpreter applies all device colour operators including G and K" {
     }
     if sc_dl.ops.get_cloned(3) is .Some(.Stroke { color, .. }) {
         assert color.r == 0.5 && color.g == 0.5 && color.b == 0.5
+    } else {
+        assert false
+    }
+    if sc_dl.ops.get_cloned(5) is .Some(.Fill { color, .. }) {
+        assert color.r == 0.25 && color.g == 0.25 && color.b == 0.25
+    } else {
+        assert false
+    }
+    if sc_dl.ops.get_cloned(7) is .Some(.Stroke { color, .. }) {
+        assert color.r == 1.0 && color.g == 0.0 && color.b == 0.0
     } else {
         assert false
     }
@@ -397,6 +408,18 @@ test "interpreter concatenates cm and handles mid-path transform changes" {
     assert count_ops(mre, 3u64) == 2u64
     assert count_ops(mre, 4u64) == 3u64
     assert count_ops(mre, 7u64) == 1u64
+    // nested cm: translate then scale composes with scale applied first
+    let nested = content_dl(b"1 0 0 1 100 50 cm 2 0 0 2 0 0 cm 1 1 m 0 0 l S", b"")?
+    if nested.ops.get_cloned(0) is .Some(.MoveTo { x, y }) {
+        assert x == 1.0 && y == 1.0
+    } else {
+        assert false
+    }
+    if nested.ops.get_cloned(2) is .Some(.Stroke { ctm, .. }) {
+        assert ctm.a == 2.0 && ctm.d == 2.0 && ctm.e == 100.0 && ctm.f == 50.0
+    } else {
+        assert false
+    }
 }
 
 test "interpreter applies line state and ExtGState properties" {
@@ -433,7 +456,7 @@ test "interpreter applies line state and ExtGState properties" {
     }
     // unsupported ExtGState keys (BM, SMask, D) are recorded skips; unknown name too
     let b2 = Builder.new()
-    let gs2 = b2.add(b"<< /Type /ExtGState /BM /Multiply /SMask << /S /Luminosity >> /D [[1 2] 0] >>")
+    let gs2 = b2.add(b"<< /Type /ExtGState /BM /Multiply /SMask << /S /Luminosity >> /D [[1 2] 0] /Foo 1 /OPM 1 >>")
     let res2 = with_ref("<< /ExtGState << /GS1 ", gs2, " 0 R >> >>")
     let sk = run_with_builder(mut b2, b"/GS1 gs /Missing gs 0 0 5 5 re f", res2.view_of(), 0u64)?
     assert sk.skipped_ops == 4u64
@@ -478,6 +501,15 @@ test "interpreter implements clip semantics including clip at paint" {
     } else {
         assert false
     }
+    // clip under cm, persisted for the painted path, restored by Q
+    let f = content_dl(b"q 2 0 0 2 10 10 cm 0 0 5 5 re W n 0 0 20 20 re f Q 0 0 5 5 re f", b"")?
+    assert op_names(f) == [1u8, 6u8, 11u8, 6u8, 8u8, 2u8, 6u8, 8u8]
+    if f.ops.get_cloned(2) is .Some(.ClipOnly { rule, ctm }) {
+        assert rule == .NonZero && ctm.a == 2.0 && ctm.e == 10.0 && ctm.f == 10.0
+    } else {
+        assert false
+    }
+    assert count_ops(f, 1u64) == 1u64 && count_ops(f, 2u64) == 1u64
 }
 
 test "interpreter save and restore restores graphics state" {
@@ -589,6 +621,14 @@ test "interpreter recovers malformed operand sequences without trapping" {
     assert j.malformed_ops == 6u64
     assert count_ops(j, 1u64) == 1024u64 && count_ops(j, 2u64) == 1024u64
     assert count_ops(j, 8u64) == 1u64
+    // unclosed dict / array at EOF is recovered and counted
+    let d1 = content_dl(b"<< /A 1 0 0 5 5 re f", b"")?
+    assert d1.malformed_ops >= 1u64
+    let d2 = content_dl(b"[1 2 3 0 0 5 5 re f", b"")?
+    assert d2.malformed_ops >= 1u64
+    // tokenizer structural failures surface as a typed Content error
+    assert content_err(b"(unterminated", b"") is .Some(.Content { .. })
+    assert content_err(b"<abc", b"") is .Some(.Content { .. })
 }
 
 test "interpreter executes form xobject with matrix bbox clip and nested resources" {
@@ -642,7 +682,7 @@ test "interpreter executes form xobject with matrix bbox clip and nested resourc
     }
 }
 
-test "interpreter limits nested form recursion and records skip" {
+test "interpreter limits nested form recursion depth and records skip" {
     let b = Builder.new()
     let form_id = b.reserve()
     let extra = std.bytes.Bytes.new()
@@ -829,4 +869,28 @@ test "interpreter skips every text sh and marked content operator without error"
     assert dl.unknown_ops == 0u64 && dl.malformed_ops == 0u64
     assert dl.skipped_ops == 18u64
     assert count_ops(dl, 8u64) == 1u64
+}
+
+test "interpreter op coverage table covers every implemented operator" {
+    // Operators covered here (each row asserts a clean interpretation and the
+    // dedicated tests above assert the produced DL fields):
+    // q Q cm | m l c v y re h | f F f* B B* b b* S s n | W W* |
+    // g G rg RG k K cs CS sc scn SC SCN | w J j M | gs | Do.
+    let samples: Vec<str> = [
+        "q 2 0 0 2 0 0 cm 0 0 m 1 1 l 2 2 3 3 4 4 c 5 5 6 6 v 7 7 8 8 y 0 0 1 1 re h W n Q",
+        "0 0 1 1 re f 0 0 1 1 re F 0 0 1 1 re f* 0 0 1 1 re B 0 0 1 1 re B* 0 0 1 1 re b 0 0 1 1 re b* 0 0 1 1 re S 0 0 1 1 re s 0 0 1 1 re W* n",
+        "0.5 g 0.5 G 1 0 0 rg 1 0 0 RG 0 1 1 0 k 0 1 1 0 K /DeviceRGB cs 1 0 0 scn /DeviceRGB CS 1 0 0 SCN /DeviceGray cs 0.5 sc /DeviceGray CS 0.5 SC 0 0 1 1 re f",
+        "2 w 1 J 1 j 4 M 0 0 1 1 re S /Span << /Lang (en) >> BDC EMC [1 2] 0 d /Tag BX EX 0 0 1 1 re f",
+    ]
+    for i in 0u64..samples.len() {
+        let text = samples.get_cloned(i) ?? ""
+        let bytes: [u8] = text
+        let dl = content_dl(bytes, b"")?
+        assert dl.malformed_ops == 0u64 && dl.unknown_ops == 0u64
+        assert dl.ops.len() > 0u64
+    }
+    // gs and Do (resource-dependent implemented operators) with empty resources
+    let res = content_dl(b"/GS0 gs /X0 Do 0 0 5 5 re f", b"")?
+    assert res.malformed_ops == 0u64 && res.skipped_ops == 2u64
+    assert count_ops(res, 8u64) == 1u64
 }
