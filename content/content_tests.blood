@@ -111,25 +111,47 @@ test "content tokenizes every tier one operator in order" {
     assert all.len() == 73u64
     let expected: Vec<OperatorId> = []
     let src = std.bytes.Bytes.new()
+    let inline_pos: u64 = 0u64
+    let inline_added = false
     for i in 0u64..all.len() {
         let id = all.get_cloned(i) ?? .SaveState
-        if !(id is .InlineBegin) && !(id is .InlineData) && !(id is .InlineEnd) {
+        if id is .InlineBegin {
+            inline_pos = expected.len()
+            src.push_str("BI /W 1 ID ")
+            src.push_byte(0x00u8)
+            src.push_str(" EI ")
+            inline_added = true
+        } else if !(id is .InlineData) && !(id is .InlineEnd) {
             expected.push(id)
             src.push_str(operator_name(id))
             src.push_byte(' ')
         }
     }
+    assert inline_added
     let bytes = src.into_vec()
     let toks = tokenize(bytes)?
     assert count_unknown_operators(toks) == 0u64
     let got: Vec<OperatorId> = []
+    let inline_index: u64 = 0u64
+    let inline_count = 0u64
+    let tok_index = 0u64
     for tok in move toks {
         assert !tok.unknown
         match move tok.kind {
             .Operator(.Known(id)) => got.push(id),
+            .InlineImage(img) => {
+                inline_count += 1u64
+                inline_index = tok_index
+                assert !img.has_length
+                assert img.payload.len() == 1u64
+                assert (img.payload.get_cloned(0) ?? 255u8) == 0u8
+            },
             _ => assert false,
         }
+        tok_index += 1u64
     }
+    assert inline_count == 1u64 && inline_index == inline_pos
+    assert tok_index == expected.len() + 1u64
     assert got.len() == expected.len()
     for i in 0u64..expected.len() {
         let a = expected.get_cloned(i) ?? .SaveState
@@ -381,6 +403,42 @@ test "content tokenizes dicts arrays booleans null and comments" {
     assert tokenize_err(b"1 2 %comment") is .Some(.UnterminatedComment { .. })
 }
 
+test "content tokenizes nested dict and array containers" {
+    let toks = tokenize(b"<< /A [1 << /B [true] >> 2] >>")?
+    assert toks.len() == 13u64
+    let idx = 0u64
+    for tok in move toks {
+        match move tok.kind {
+            .DictStart => assert idx == 0u64 || idx == 4u64,
+            .DictEnd => assert idx == 9u64 || idx == 12u64,
+            .ArrayStart => assert idx == 2u64 || idx == 6u64,
+            .ArrayEnd => assert idx == 8u64 || idx == 11u64,
+            .Name(v) => {
+                if idx == 1u64 {
+                    assert std.bytes.eq(v, b"A")
+                } else if idx == 5u64 {
+                    assert std.bytes.eq(v, b"B")
+                } else {
+                    assert false
+                }
+            },
+            .Int(v) => {
+                if idx == 3u64 {
+                    assert v == 1i64
+                } else if idx == 10u64 {
+                    assert v == 2i64
+                } else {
+                    assert false
+                }
+            },
+            .Bool(v) => assert idx == 7u64 && v,
+            _ => assert false,
+        }
+        idx += 1u64
+    }
+    assert idx == 13u64
+}
+
 test "content treats empty and whitespace streams as no tokens" {
     assert tokenize(b"")?.len() == 0u64
     assert tokenize(b" \t\r\n\x0c\x00 " )?.len() == 0u64
@@ -422,8 +480,8 @@ test "content records unknown operators and continues" {
 }
 
 test "content records token byte offsets" {
-    let toks = tokenize(b"1 2.5 /Nm (hi) [true]")?
-    assert toks.len() == 7u64
+    let toks = tokenize(b"1 2.5 /Nm (hi) [true] q")?
+    assert toks.len() == 8u64
     let idx = 0u64
     for tok in move toks {
         let span: (u64, u64) = match idx {
@@ -433,12 +491,19 @@ test "content records token byte offsets" {
             3u64 => (10u64, 14u64),
             4u64 => (15u64, 16u64),
             5u64 => (16u64, 20u64),
-            _ => (20u64, 21u64),
+            6u64 => (20u64, 21u64),
+            _ => (22u64, 23u64),
         }
         assert tok.start == span.0 && tok.end == span.1
+        if idx == 7u64 {
+            match move tok.kind {
+                .Operator(.Known(.SaveState)) => (),
+                _ => assert false,
+            }
+        }
         idx += 1u64
     }
-    assert idx == 7u64
+    assert idx == 8u64
 }
 
 test "content tokenizes inline image with length and embedded ei bytes" {
@@ -714,8 +779,8 @@ test "content rejects malformed inline images and garbage bytes" {
     assert tokenize_err(b"BI /W 1 /L 5 ID abc") is .Some(.Scan { .. })
     assert tokenize_err(b"BI /W 1 /L -1 ID") is .Some(.BadInlineImage { .. })
     assert tokenize_err(b"BI /W 1 /L /N ID") is .Some(.BadInlineImage { .. })
-    assert tokenize_err(b"BI /W 1 /DP << /A 1 ID") is .Some(_)
-    assert tokenize_err(b"BI /W 1 /D [1 0 ID") is .Some(_)
+    assert tokenize_err(b"BI /W 1 /DP << /A 1 ID") is .Some(.BadInlineImage { .. })
+    assert tokenize_err(b"BI /W 1 /D [1 0 ID") is .Some(.BadInlineImage { .. })
     assert tokenize_err(b"1 \x01 2") is .Some(.UnexpectedByte { .. })
     assert tokenize_err(b"\xff") is .Some(.UnexpectedByte { .. })
     assert tokenize_err(b"{ }") is .Some(.UnexpectedDelimiter { .. })
@@ -749,7 +814,7 @@ test "content records escaped string offsets and eof position" {
     assert tk.position() == 4u64
 }
 
-test "content enforces inline nesting and parameter bounds" {
+test "content enforces inline nesting and parameter limits" {
     let nested = std.bytes.Bytes.new()
     nested.push_str("BI /W 1 /D ")
     for _ in 0u64..20u64 {
