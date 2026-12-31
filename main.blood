@@ -1,0 +1,16 @@
+namespace heme
+
+/// One-line usage summary printed by the unconfigured CLI stub.
+pub fn usage_line() -> str {
+    "usage: heme <render|info> ... (CLI lands in WP 1.8)"
+}
+
+/// Exit status of the CLI stub until the real dispatch exists.
+pub fn stub_status() -> u8 {
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(usage_line())
+    stub_status()
+}

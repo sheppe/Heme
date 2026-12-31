@@ -1,0 +1,6 @@
+namespace heme
+
+test "usage stub reports status two with a usage line" {
+    assert stub_status() == 2
+    assert usage_line().starts_with("usage: heme")
+}
