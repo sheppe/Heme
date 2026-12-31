@@ -1,6 +1,6 @@
 # Heme — Development Plan
 
-> **Status:** v1.0 — round-0 planning reports incorporated; **awaiting owner confirmation** of the plan and its phases (see §10). No implementation code exists; nothing beyond planning has been done.
+> **Status:** v1.0 — round-0 planning reports incorporated. Owner confirmed the plan (D1–D12) and the phases; **Phase 0 gate PASS and signed** (`docs/phase0/PHASE0_REPORT.md`); **Phase 1 in progress** (owner: "Looks good, go ahead with Phase 1", 2026-12-31 — Phase 0 FLAGs accepted). Phase 2+ awaits owner approval.
 >
 > **Goal.** Ship Heme v0.1 — a fast, local, pure-Blood PDF viewer for Linux: open a PDF, scroll smoothly through large, graphics-heavy pages, zoom and navigate without waiting.
 >
