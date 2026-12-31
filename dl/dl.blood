@@ -1,0 +1,638 @@
+namespace heme.dl
+
+/// Frozen serialization/format version for the Heme display list (WP 1.2a).
+///
+/// Policy (additive-only from here):
+/// - Existing `Op` variant meanings and their serialization tags never change.
+/// - New op variants are appended with new tags (reserved slots below start at
+///   16: 16 TextRun, 17 ImageDraw, 18 ShadingFill, 19 GroupBegin, 20 GroupEnd,
+///   21 SoftMaskBegin, 22 SoftMaskEnd). Unknown tags fail decode rather than
+///   being guessed.
+/// - `DL_VERSION` is incremented only for an incompatible change to the header
+///   or to the encoding/semantics of an existing op; consumers reject versions
+///   they do not know (`UnsupportedVersion`).
+///
+/// Geometry contract (CTM policy, option b):
+/// - All path coordinates are in the *path user space* established by the
+///   first path-construction operator of the current path (the user space at
+///   that moment). Paint and clip ops carry `ctm: Matrix`, which maps that
+///   path user space to PDF default page user space (unrotated, PDF origin,
+///   CropBox not applied).
+/// - Fill geometry is `transform(ctm, path)`. Stroke geometry is
+///   `expand_stroke(path, style in path user space)` then `transform(ctm, ...)`,
+///   which is exact for arbitrary non-uniform/shear CTMs as long as the
+///   rasterizer expands the stroke in user space before transforming (do not
+///   scale a scalar width after transforming the path).
+/// - Page `/Rotate` and CropBox cap MediaBox origin are deliberately NOT baked
+///   into the display list: the page/raster stage composes its own page
+///   transform (CropBox ∩ MediaBox origin + rotation + dpi scale) with each
+///   op's `ctm`. `DisplayList.media`/`crop`/`rotate` carry the page geometry
+///   metadata (crop already intersected with media) for that stage.
+/// - Path construction ops `Save`/`Restore` affect the rasterizer clip stack
+///   only; the current path is not saved/restored by q/Q (PDF semantics). The
+///   interpreter keeps a clean path at form Save/Restore boundaries.
+///
+/// Paint ops carry fully resolved RGB `Color` (0..1), alpha (0..1) and stroke
+/// style, so the rasterizer needs no document access and no graphics state.
+/// `clip` on a paint op is the pending `W`/`W*` rule: the rasterizer paints
+/// using the current clip and then intersects the clip with the current path
+/// using that rule. `ClipOnly` is `W n`: intersect without painting.
+pub const DL_VERSION: u64 = 1
+
+/// Upper bound on ops in one display list (hostile-stream guard in interp).
+pub const MAX_DL_OPS: u64 = 1_000_000
+
+pub const DL_MAGIC: [u8; 4] = b"HEDL"
+
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn Matrix.identity() -> Matrix {
+    Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+/// Applies PDF matrix `m` to point `(x, y)`: `x' = a*x + c*y + e`,
+/// `y' = b*x + d*y + f`.
+pub fn Matrix.apply(m: Matrix, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+/// PDF `cm`-style concatenation: returns the transform that applies `added`
+/// first (in the new user space) and then `current`: `p -> current(added(p))`.
+pub fn Matrix.concat(current: Matrix, added: Matrix) -> Matrix {
+    Matrix {
+        a: current.a * added.a + current.c * added.b,
+        b: current.b * added.a + current.d * added.b,
+        c: current.a * added.c + current.c * added.d,
+        d: current.b * added.c + current.d * added.d,
+        e: current.a * added.e + current.c * added.f + current.e,
+        f: current.b * added.e + current.d * added.f + current.f,
+    }
+}
+
+pub fn Matrix.determinant(m: Matrix) -> f64 {
+    m.a * m.d - m.b * m.c
+}
+
+/// Inverse affine matrix, or `.None` when the determinant is near zero
+/// (singular/degenerate transform).
+pub fn Matrix.invert(m: Matrix) -> Option<Matrix> {
+    let det = m.determinant()
+    if !(det >= 1.0e-12 || det <= -1.0e-12) {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    .Some(Matrix {
+        a: m.d * inv_det,
+        b: -m.b * inv_det,
+        c: -m.c * inv_det,
+        d: m.a * inv_det,
+        e: (m.c * m.f - m.d * m.e) * inv_det,
+        f: (m.b * m.e - m.a * m.f) * inv_det,
+    })
+}
+
+pub fn Matrix.has_non_finite(m: Matrix) -> bool {
+    !(std.f64.is_finite(m.a)
+        && std.f64.is_finite(m.b)
+        && std.f64.is_finite(m.c)
+        && std.f64.is_finite(m.d)
+        && std.f64.is_finite(m.e)
+        && std.f64.is_finite(m.f))
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+pub fn Rect.width(r: Rect) -> f64 {
+    r.x1 - r.x0
+}
+
+pub fn Rect.height(r: Rect) -> f64 {
+    r.y1 - r.y0
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = std.num.max<f64>(a.x0, b.x0)
+    let y0 = std.num.max<f64>(a.y0, b.y0)
+    let x1 = std.num.min<f64>(a.x1, b.x1)
+    let y1 = std.num.min<f64>(a.y1, b.y1)
+    Rect { x0: x0, y0: y0, x1: std.num.max<f64>(x0, x1), y1: std.num.max<f64>(y0, y1) }
+}
+
+/// Resolved DeviceRGB colour in 0..1.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+pub fn Color.black() -> Color {
+    Color { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StrokeStyle {
+    pub width: f64
+    pub cap: LineCap
+    pub join: LineJoin
+    pub miter: f64
+}
+
+pub fn StrokeStyle.default() -> StrokeStyle {
+    StrokeStyle { width: 1.0, cap: .Butt, join: .Miter, miter: 10.0 }
+}
+
+/// Display-list operations (version 1, WP 1.2a). Existing tags 1..12:
+/// 1 Save, 2 Restore, 3 MoveTo, 4 LineTo, 5 CurveTo, 6 Rect, 7 ClosePath,
+/// 8 Fill, 9 Stroke, 10 FillStroke, 11 ClipOnly, 12 EndPath.
+/// Reserved additive slots (not emitted in 1.2a): 16 TextRun, 17 ImageDraw,
+/// 18 ShadingFill, 19 GroupBegin, 20 GroupEnd, 21 SoftMaskBegin, 22 SoftMaskEnd.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Save,
+    Restore,
+    MoveTo { x: f64, y: f64 },
+    LineTo { x: f64, y: f64 },
+    CurveTo { x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64 },
+    Rect { x: f64, y: f64, w: f64, h: f64 },
+    ClosePath,
+    Fill { rule: FillRule, color: Color, alpha: f64, ctm: Matrix, clip: Option<FillRule> },
+    Stroke { color: Color, alpha: f64, style: StrokeStyle, ctm: Matrix, clip: Option<FillRule> },
+    FillStroke {
+        rule: FillRule,
+        fill: Color,
+        fill_alpha: f64,
+        stroke: Color,
+        stroke_alpha: f64,
+        style: StrokeStyle,
+        ctm: Matrix,
+        clip: Option<FillRule>,
+    },
+    ClipOnly { rule: FillRule, ctm: Matrix },
+    EndPath,
+}
+
+pub struct DisplayList {
+    pub version: u64
+    pub ops: Vec<Op>
+    pub media: Rect
+    pub crop: Rect
+    pub rotate: u16
+    pub skipped_ops: u64
+    pub unknown_ops: u64
+    pub malformed_ops: u64
+}
+
+pub fn DisplayList.new(media: Rect, crop: Rect, rotate: u16) -> DisplayList {
+    DisplayList {
+        version: DL_VERSION,
+        ops: Vec.new(),
+        media: media,
+        crop: crop,
+        rotate: rotate,
+        skipped_ops: 0u64,
+        unknown_ops: 0u64,
+        malformed_ops: 0u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadMagic,
+    UnsupportedVersion { version: u64 },
+    Truncated { at: u64 },
+    BadTag { tag: u8 },
+    BadEnum { what: u8, value: u8 },
+    TrailingBytes { at: u64 },
+    LimitExceeded { limit: u64 },
+}
+
+pub fn format_error(e: Error) -> str {
+    match e {
+        .BadMagic => "display list: bad magic",
+        .UnsupportedVersion { version } => "display list: unsupported version $version",
+        .Truncated { at } => "display list: truncated at byte $at",
+        .BadTag { tag } => "display list: unknown op tag $tag",
+        .BadEnum { what, value } => "display list: invalid enum $value (field $what)",
+        .TrailingBytes { at } => "display list: trailing bytes at byte $at",
+        .LimitExceeded { limit } => "display list: op count exceeds limit $limit",
+    }
+}
+
+@inline(always)
+priv fn push_f64(mut out: std.bytes.Bytes, x: f64) {
+    out.push_u64_le(std.f64.to_bits(x))
+}
+
+@inline(always)
+priv fn push_matrix(mut out: std.bytes.Bytes, m: Matrix) {
+    push_f64(mut out, m.a)
+    push_f64(mut out, m.b)
+    push_f64(mut out, m.c)
+    push_f64(mut out, m.d)
+    push_f64(mut out, m.e)
+    push_f64(mut out, m.f)
+}
+
+@inline(always)
+priv fn push_color(mut out: std.bytes.Bytes, c: Color) {
+    push_f64(mut out, c.r)
+    push_f64(mut out, c.g)
+    push_f64(mut out, c.b)
+}
+
+@inline(always)
+priv fn push_rect(mut out: std.bytes.Bytes, r: Rect) {
+    push_f64(mut out, r.x0)
+    push_f64(mut out, r.y0)
+    push_f64(mut out, r.x1)
+    push_f64(mut out, r.y1)
+}
+
+@inline(always)
+priv fn rule_code(r: FillRule) -> u8 {
+    match r {
+        .NonZero => 0u8,
+        .EvenOdd => 1u8,
+    }
+}
+
+@inline(always)
+priv fn cap_code(c: LineCap) -> u8 {
+    match c {
+        .Butt => 0u8,
+        .Round => 1u8,
+        .Square => 2u8,
+    }
+}
+
+@inline(always)
+priv fn join_code(j: LineJoin) -> u8 {
+    match j {
+        .Miter => 0u8,
+        .Round => 1u8,
+        .Bevel => 2u8,
+    }
+}
+
+@inline(always)
+priv fn clip_code(c: Option<FillRule>) -> u8 {
+    match c {
+        .None => 0u8,
+        .Some(r) => rule_code(r) + 1u8,
+    }
+}
+
+@inline(always)
+priv fn push_stroke_style(mut out: std.bytes.Bytes, s: StrokeStyle) {
+    push_f64(mut out, s.width)
+    out.push_byte(cap_code(s.cap))
+    out.push_byte(join_code(s.join))
+    push_f64(mut out, s.miter)
+}
+
+/// Canonical deterministic serialization (WP 1.2a format 1):
+/// magic `HEDL` (4 bytes), version u32 LE, media/crop Rect (4 f64 LE bits
+/// each), rotate u16 LE, skipped/unknown/malformed u64 LE, op_count u64 LE,
+/// then each op: tag u8 followed by its fixed little-endian payload
+/// (f64 values as IEEE-754 bit patterns via u64 LE; enums as u8; clip as
+/// 0=None, 1=NonZero, 2=EvenOdd). No map iteration or padding.
+pub fn encode(dl: DisplayList) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + dl.ops.len() * 96u64)
+    out.push_bytes(DL_MAGIC)
+    out.push_u32_le(dl.version.to_u32())
+    push_rect(mut out, dl.media)
+    push_rect(mut out, dl.crop)
+    out.push_u16_le(dl.rotate)
+    out.push_u64_le(dl.skipped_ops)
+    out.push_u64_le(dl.unknown_ops)
+    out.push_u64_le(dl.malformed_ops)
+    out.push_u64_le(dl.ops.len())
+    let n = dl.ops.len()
+    for i in 0u64..n {
+        if dl.ops.get_cloned(i) is .Some(op) {
+            match op {
+                .Save => out.push_byte(1u8),
+                .Restore => out.push_byte(2u8),
+                .MoveTo { x, y } => {
+                    out.push_byte(3u8)
+                    push_f64(mut out, x)
+                    push_f64(mut out, y)
+                },
+                .LineTo { x, y } => {
+                    out.push_byte(4u8)
+                    push_f64(mut out, x)
+                    push_f64(mut out, y)
+                },
+                .CurveTo { x1, y1, x2, y2, x3, y3 } => {
+                    out.push_byte(5u8)
+                    push_f64(mut out, x1)
+                    push_f64(mut out, y1)
+                    push_f64(mut out, x2)
+                    push_f64(mut out, y2)
+                    push_f64(mut out, x3)
+                    push_f64(mut out, y3)
+                },
+                .Rect { x, y, w, h } => {
+                    out.push_byte(6u8)
+                    push_f64(mut out, x)
+                    push_f64(mut out, y)
+                    push_f64(mut out, w)
+                    push_f64(mut out, h)
+                },
+                .ClosePath => out.push_byte(7u8),
+                .Fill { rule, color, alpha, ctm, clip } => {
+                    out.push_byte(8u8)
+                    out.push_byte(rule_code(rule))
+                    push_color(mut out, color)
+                    push_f64(mut out, alpha)
+                    push_matrix(mut out, ctm)
+                    out.push_byte(clip_code(clip))
+                },
+                .Stroke { color, alpha, style, ctm, clip } => {
+                    out.push_byte(9u8)
+                    push_color(mut out, color)
+                    push_f64(mut out, alpha)
+                    push_stroke_style(mut out, style)
+                    push_matrix(mut out, ctm)
+                    out.push_byte(clip_code(clip))
+                },
+                .FillStroke { rule, fill, fill_alpha, stroke, stroke_alpha, style, ctm, clip } => {
+                    out.push_byte(10u8)
+                    out.push_byte(rule_code(rule))
+                    push_color(mut out, fill)
+                    push_f64(mut out, fill_alpha)
+                    push_color(mut out, stroke)
+                    push_f64(mut out, stroke_alpha)
+                    push_stroke_style(mut out, style)
+                    push_matrix(mut out, ctm)
+                    out.push_byte(clip_code(clip))
+                },
+                .ClipOnly { rule, ctm } => {
+                    out.push_byte(11u8)
+                    out.push_byte(rule_code(rule))
+                    push_matrix(mut out, ctm)
+                },
+                .EndPath => out.push_byte(12u8),
+            }
+        }
+    }
+    out.into_vec()
+}
+
+@derive(Copy)
+priv struct Reader {
+    priv pos: u64
+}
+
+priv fn Reader.new() -> Reader {
+    Reader { pos: 0u64 }
+}
+
+priv fn Reader.u8(mut r: Reader, data: [u8]) -> u8 fails { Error } {
+    if r.pos >= data.len() {
+        fail .Truncated { at: r.pos }
+    }
+    let v = data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn Reader.u16(mut r: Reader, data: [u8]) -> u16 fails { Error } {
+    if r.pos > data.len() || data.len() - r.pos < 2u64 {
+        fail .Truncated { at: r.pos }
+    }
+    let v = std.bytes.load_u16_le(data, r.pos)
+    r.pos += 2u64
+    v
+}
+
+priv fn Reader.u32(mut r: Reader, data: [u8]) -> u32 fails { Error } {
+    if r.pos > data.len() || data.len() - r.pos < 4u64 {
+        fail .Truncated { at: r.pos }
+    }
+    let v = std.bytes.load_u32_le(data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+priv fn Reader.u64(mut r: Reader, data: [u8]) -> u64 fails { Error } {
+    if r.pos > data.len() || data.len() - r.pos < 8u64 {
+        fail .Truncated { at: r.pos }
+    }
+    let v = std.bytes.load_u64_le(data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+priv fn Reader.f64(mut r: Reader, data: [u8]) -> f64 fails { Error } {
+    std.f64.from_bits(r.u64(data)?)
+}
+
+priv fn Reader.rect(mut r: Reader, data: [u8]) -> Rect fails { Error } {
+    Rect {
+        x0: r.f64(data)?,
+        y0: r.f64(data)?,
+        x1: r.f64(data)?,
+        y1: r.f64(data)?,
+    }
+}
+
+priv fn Reader.matrix(mut r: Reader, data: [u8]) -> Matrix fails { Error } {
+    Matrix {
+        a: r.f64(data)?,
+        b: r.f64(data)?,
+        c: r.f64(data)?,
+        d: r.f64(data)?,
+        e: r.f64(data)?,
+        f: r.f64(data)?,
+    }
+}
+
+priv fn Reader.color(mut r: Reader, data: [u8]) -> Color fails { Error } {
+    Color { r: r.f64(data)?, g: r.f64(data)?, b: r.f64(data)? }
+}
+
+priv fn Reader.fill_rule(mut r: Reader, data: [u8]) -> FillRule fails { Error } {
+    match r.u8(data)? {
+        0u8 => .NonZero,
+        1u8 => .EvenOdd,
+        v => fail .BadEnum { what: 1u8, value: v },
+    }
+}
+
+priv fn Reader.clip_rule(mut r: Reader, data: [u8]) -> Option<FillRule> fails { Error } {
+    match r.u8(data)? {
+        0u8 => .None,
+        1u8 => .Some(.NonZero),
+        2u8 => .Some(.EvenOdd),
+        v => fail .BadEnum { what: 2u8, value: v },
+    }
+}
+
+priv fn Reader.line_cap(mut r: Reader, data: [u8]) -> LineCap fails { Error } {
+    match r.u8(data)? {
+        0u8 => .Butt,
+        1u8 => .Round,
+        2u8 => .Square,
+        v => fail .BadEnum { what: 3u8, value: v },
+    }
+}
+
+priv fn Reader.line_join(mut r: Reader, data: [u8]) -> LineJoin fails { Error } {
+    match r.u8(data)? {
+        0u8 => .Miter,
+        1u8 => .Round,
+        2u8 => .Bevel,
+        v => fail .BadEnum { what: 4u8, value: v },
+    }
+}
+
+priv fn Reader.stroke_style(mut r: Reader, data: [u8]) -> StrokeStyle fails { Error } {
+    StrokeStyle {
+        width: r.f64(data)?,
+        cap: r.line_cap(data)?,
+        join: r.line_join(data)?,
+        miter: r.f64(data)?,
+    }
+}
+
+/// Decodes the canonical format written by `encode`; rejects unknown versions
+/// and tags, invalid enum bytes, truncation and trailing bytes.
+pub fn decode(data: [u8]) -> DisplayList fails { Error } {
+    if data.len() < 4u64 {
+        fail .Truncated { at: data.len() }
+    }
+    for i in 0u64..4u64 {
+        if data[i] != DL_MAGIC[i] {
+            fail .BadMagic
+        }
+    }
+    let r = Reader.new()
+    r.pos = 4u64
+    let version = r.u32(data)?.to_u64()
+    if version != DL_VERSION {
+        fail .UnsupportedVersion { version: version }
+    }
+    let media = r.rect(data)?
+    let crop = r.rect(data)?
+    let rotate = r.u16(data)?
+    let skipped = r.u64(data)?
+    let unknown = r.u64(data)?
+    let malformed = r.u64(data)?
+    let count = r.u64(data)?
+    if count > MAX_DL_OPS {
+        fail .LimitExceeded { limit: MAX_DL_OPS }
+    }
+    let ops: Vec<Op> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let tag = r.u8(data)?
+        let op: Op = match tag {
+            1u8 => Op.Save,
+            2u8 => Op.Restore,
+            3u8 => Op.MoveTo { x: r.f64(data)?, y: r.f64(data)? },
+            4u8 => Op.LineTo { x: r.f64(data)?, y: r.f64(data)? },
+            5u8 => Op.CurveTo {
+                x1: r.f64(data)?,
+                y1: r.f64(data)?,
+                x2: r.f64(data)?,
+                y2: r.f64(data)?,
+                x3: r.f64(data)?,
+                y3: r.f64(data)?,
+            },
+            6u8 => Op.Rect { x: r.f64(data)?, y: r.f64(data)?, w: r.f64(data)?, h: r.f64(data)? },
+            7u8 => Op.ClosePath,
+            8u8 => {
+                let rule = r.fill_rule(data)?
+                let color = r.color(data)?
+                let alpha = r.f64(data)?
+                let ctm = r.matrix(data)?
+                let clip = r.clip_rule(data)?
+                Op.Fill { rule: rule, color: color, alpha: alpha, ctm: ctm, clip: clip }
+            },
+            9u8 => {
+                let color = r.color(data)?
+                let alpha = r.f64(data)?
+                let style = r.stroke_style(data)?
+                let ctm = r.matrix(data)?
+                let clip = r.clip_rule(data)?
+                Op.Stroke { color: color, alpha: alpha, style: style, ctm: ctm, clip: clip }
+            },
+            10u8 => {
+                let rule = r.fill_rule(data)?
+                let fill = r.color(data)?
+                let fill_alpha = r.f64(data)?
+                let stroke = r.color(data)?
+                let stroke_alpha = r.f64(data)?
+                let style = r.stroke_style(data)?
+                let ctm = r.matrix(data)?
+                let clip = r.clip_rule(data)?
+                Op.FillStroke {
+                    rule: rule,
+                    fill: fill,
+                    fill_alpha: fill_alpha,
+                    stroke: stroke,
+                    stroke_alpha: stroke_alpha,
+                    style: style,
+                    ctm: ctm,
+                    clip: clip,
+                }
+            },
+            11u8 => {
+                let rule = r.fill_rule(data)?
+                let ctm = r.matrix(data)?
+                Op.ClipOnly { rule: rule, ctm: ctm }
+            },
+            12u8 => Op.EndPath,
+            other => fail .BadTag { tag: other },
+        }
+        ops.push(op)
+    }
+    if r.pos != data.len() {
+        fail .TrailingBytes { at: r.pos }
+    }
+    DisplayList {
+        version: DL_VERSION,
+        ops: ops,
+        media: media,
+        crop: crop,
+        rotate: rotate,
+        skipped_ops: skipped,
+        unknown_ops: unknown,
+        malformed_ops: malformed,
+    }
+}
