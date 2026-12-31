@@ -1,7 +1,7 @@
 # Phase 1 verification — Heme PDF core
 
-Tester: application-tester · Verification date: 2026-12-31 (UTC) · Pin: `9cf2624` (`9cf26242a8adb5b959eb3bde00458f815d9355e4`) · Archive: `out/archive/9cf2624` (38 files == `git ls-tree -r --name-only 9cf2624`; pristine `git archive` copy)
-Status: **WP-1.1a PASS @ 9cf2624** (open P0/P1 = 0; open P2 = 1, V-1 listed below)
+Tester: application-tester · Verification date: 2026-12-31 (UTC) · Pins verified: `9cf2624` (WP-1.1a; archive `out/archive/9cf2624`, 38 files == tree) and `0a5c5f4` (WP-1.1b; archive `out/archive/0a5c5f4`, 44 files == tree); pristine `git archive` copies
+Status: **WP-1.1a PASS @ 9cf2624; WP-1.1b PASS @ 0a5c5f4** (open P0/P1 = 0; open P2 = 0 — V-1 closed by P1-R19 + test `182e7ce`)
 Environment: `env: cpu=Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz nproc=12 ram_gb=15.3 kernel=7.4.0-5-cachyos governor=powersave blood=blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a) poppler=pdftoppm version 26.12.0 commit=a66bb40d3bf878fb0af595c8a824092148e29a28 date=2026-12-31T21:57:53Z display=wayland=none x11=none session=unknown` — `tools/env_note.sh` was run on the live repo at docs-only commit `a66bb40`; `git diff --name-status 9cf2624..a66bb40` shows only the two round-2 brief files added, no code change. Verified pin is `9cf2624`.
 Independence: every command below was re-run by the tester from the archive root with its own build of the binary; the engineer report (`docs/phase1/reports/wp-1.1a-engineer.md`, coordinator-composed) was compared, never accepted as evidence. The live tree was not used for verification (it held an untracked `content/` WIP from the parallel WP 1.1b session, ignored).
 Privacy: no private corpus file was opened, named, or copied; labels/numbers only.
@@ -79,3 +79,69 @@ Open counts at `9cf2624`: P0 = 0, P1 = 0, P2 = 1 (V-1).
 ### Substance review
 
 Assertions are real, not vacuous: tests compare exact byte vectors and numeric values (page boxes, rotates, decoded content bytes, predictor outputs, LZW 600-byte sequence, JPEG RGBA sample, inline payload ranges) and assert specific error variants through `try … catch` helpers (`attempt_*`) rather than bare `is_err`. The LZW suite genuinely distinguishes EarlyChange: two distinct 600-byte encodings decode under EC1 and EC0 respectively, and the EC0 vector fails `.BadLzw` under EC1; the text vectors cover clear and no-clear streams. The inline scanner test really embeds literal `EI` bytes (`EI EI \x01\x02`) in the payload and asserts the payload is not cut early; the known-length and heuristic variants both have tests and match R18. Robustness tests cover truncated PDFs, malformed xref, bad stream length, degenerate/missing boxes, bad Contents/Resources and every filter/predictor failure path; `blood test` completes 34/34, so no path traps, and manual review found no unchecked indexing or unchecked arithmetic on untrusted input (all slices/indices are guarded or loop-bounded; `&&`/`||` short-circuit is used in guards). Independent probes beyond the suite confirmed R14 (`360→0`, `45→90`) and `/Prev` incremental updates (`page_count == 2`, delegated to `pdf.parse_doc`). Notes, not defects: the suite does not test rotate `360`/`45` or a Heme-level `/Prev` incremental PDF (both verified by probe; `pdf` has its own `/Prev` tests); R16's over-limit content array is code-inspected (limit checks present) but not exercised; `filters/` is split across `filters.blood`/`predictors.blood`/`inline.blood` in the same `heme.filters` namespace (compliant with P1-R2; the plan's "exactly four files" wording was too narrow); a local `decode_flate` stage exists inside `decode_chain` while direct Flate/ASCIIHex chains still delegate to `pdf` (not a duplicate decode path).
+
+
+## WP-1.1b verification — commit 0a5c5f4 — verdict: PASS
+
+Pin: `0a5c5f42489875f08bf22593d73eada9b7fa9e56` · Archive: `out/archive/0a5c5f4` (44 files == `git ls-tree -r --name-only 0a5c5f4`; extracted before any build; pristine `git archive` copy)
+Scope: `content` tokenizer + operator table (WP 1.1b DoD; rulings P1-R2, P1-R8, P1-R11, P1-R18, P1-R20). WP-1.1a status carried forward: `git diff --stat 9cf2624..0a5c5f4 -- doc filters main.blood package.blood package.lock blood-lint.json` shows only `doc/doc_tests.blood` (+30 lines, the P1-R19 addendum `182e7ce`); production `doc`/`filters`/manifest/main unchanged, so **WP-1.1a stays PASS** at `9cf2624`. The addendum test `doc normalizes reversed corner order rectangles` (`doc/doc_tests.blood:625`) passes (`blood test -k reversed` → 1/1), closing V-1 (P1-R19).
+Environment: `env: cpu=Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz nproc=12 ram_gb=15.3 kernel=7.4.0-5-cachyos governor=powersave blood=blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a) poppler=pdftoppm version 26.12.0 commit=51954dfa8ecc2ecd24d5f1005b86e64cd0a23954 date=2026-12-31T22:09:47Z display=wayland=none x11=none session=unknown` — `tools/env_note.sh` was run on the live repo at docs-only commit `51954df`; verified pin is `0a5c5f4` (r3 briefs commit `51954df` is docs-only on top of `0a5c5f4`).
+Independence: all commands re-run by the tester from the archive root with its own build; engineer report claims compared, never accepted. Live tree not used (parallel WP 1.1c WIP ignored).
+Privacy: no private corpus file opened, named, or copied; labels/numbers only.
+
+### Headline gate outputs (tester re-run, archive root)
+
+```
+$ blood check
+ok: check
+$ blood lint
+ok: 0 lint findings
+$ cat blood-lint.json
+{
+  "allow": ["unwired_export"]
+}
+$ blood test --list
+... (58 titles: 23 heme.content.*, 12 heme.doc.*, 22 heme.filters.*, 1 heme.usage.*)
+ok listed=58 picked=58 executed=0 passed=0 failed=0 skipped=0 refused=0
+$ blood test
+note: test verdict cache disabled for .: native link inputs could not be proved
+ok listed=0 picked=58 executed=58 passed=58 failed=0 skipped=0 refused=0
+$ blood build heme.main -o out/heme
+ok: built heme.main -> out/heme
+$ ./out/heme; echo exit=$?
+usage: heme <render|info> ... (CLI lands in WP 1.8)
+exit=2
+$ blood test -k reversed
+note: test verdict cache disabled for .: native link inputs could not be proved
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+```
+
+### Per-row results
+
+| Check id | Result | Observed |
+|---|---|---|
+| W1.1b-01 | PASS | `content/content.blood` + `content/content_tests.blood` both `namespace heme.content`; `find . -name package.blood` → only `./package.blood`; no nested package |
+| W1.1b-02 | PASS | `blood check` → `ok: check`, exit 0 with content module present |
+| W1.1b-03 | PASS | `blood lint` → `ok: 0 lint findings`, exit 0; `blood-lint.json` `allow` exactly `["unwired_export"]` (P1-R13) |
+| W1.1b-04 | PASS | 58 tests listed (`heme.content` 23, `heme.doc` 12 incl. the P1-R19 addendum, `heme.filters` 22, `heme.usage` 1); `blood test` exit 0 `picked=58 executed=58 passed=58 failed=0 skipped=0 refused=0` |
+| W1.1b-05 | PASS | Numbers: ints `0 -0 +7 42 -17 i64::MAX i64::MIN`, reals `3.5 -0.25 .5 -.5 3. +.5` exact; names `/Foo#20Bar`, `/A#23B`, `/`, `/Pair#41#42`, `/A#2FB`, `/X#FF` decoded, bad `#` escapes → `.BadNameEscape`; `true`/`false`/`null` token tests; `%` comments LF/CRLF/CR + EOF → `.UnterminatedComment` (R20); empty/whitespace stream → 0 tokens |
+| W1.1b-06 | PASS | Literal strings: all escapes `\n \r \t \b \f \( \) \\` exact; octal `\101\12\0\377` → `A\x0a\x00\xff`; `\1019` → `A9`; unknown `\q` → `q`; LF and CRLF line continuation; raw CR/CRLF/LF → LF; nested `(a(b)c)` and `((x))`; unterminated `(abc`, `(abc\` → `.UnterminatedString` (octal >255 masking present in code via `& 255`, see notes) |
+| W1.1b-07 | PASS | Hex strings `<48656c6c6f>`, spaced `<4 8 6 5 6c 6 c 6 f>`, odd `<414>` → `41 40`, `<abc>` → `ab c0`, empty `<>`; `<abc` → `.UnterminatedHexString`; `<4G>` / `< 4 G >` → `.BadHexString` |
+| W1.1b-08 | PASS | Nested `<< /A [1 << /B [true] >> 2] >>` tokenizes to 13 tokens with exact DictStart/DictEnd/ArrayStart/ArrayEnd positions and values; container test covers dict/array/bool/null/name/string/int/real at expected indices |
+| W1.1b-09 | PASS | `content tokenizes every tier one operator in order`: 73 `OperatorId`s (all Tier-1 operators of PLAN §4.1: q Q cm m l c v y re h f F f* B B* b b* S s n W W*; g G rg RG k K cs CS scn SC SCN; gs Do sh; BT ET Tf Tm Td TD T* TL Tc Tw Tz Ts Tr Tj TJ ' "; d0 d1; BDC EMC; BI/ID/EI, plus BMC/MP/DP and skip ops) built into a stream with a BI/ID/EI inline image; token sequence matches expected ids in order, inline token at the recorded index, 0 unknown tokens |
+| W1.1b-10 | PASS | Operator table test loops all 73 ids: `operator_id(operator_name(id)) == id`, `operator_class(id) != .Unknown`, `classify_operator(name) == class`; class assertions for GraphicsState/Path/Color/Text/Type3/XObject/Shading/MarkedContent/InlineImage/Skip; `zz` → `.None`/`.Unknown`; BI/ID/EI mapped; `'` and `"` spellings asserted |
+| W1.1b-11 | PASS | Inline images: known-length (`/L 7`) with payload `x EI Q!` containing literal ` EI ` bytes kept intact (`has_length`, payload/start/end/params 6 exact, token span BI..EI); heuristic raw strip (`has_length=false`, payload `\x00`); stencil payload `EI\x00\xff`; payload ` EI \x01\x02` (embedded space-EI-space with invalid continuation) skipped; `/Length 0` + nested `/DP << /Predictor 15 /Colors 3 >>` dict param, zero payload; `/L -1` and `/L /N` → `.BadInlineImage` (R20); payload owned `Vec<u8>` |
+| W1.1b-12 | PASS | Unknown operators: `1 0 0 1 0 0 cm zz 1 0 obj q /Name 99 word` → `count_unknown_operators == 3`, 3 flagged tokens, unknown names `zz`, `obj`, `word`, known `cm`/`q` still emitted, remaining ints/name tokenized; glued `qQ` → 1 unknown token; no error |
+| W1.1b-13 | PASS | Malformed: `(abc`, `(abc\` → `.UnterminatedString`; `<abc` → `.UnterminatedHexString`; `% trailing comment`, `1 2 %comment` → `.UnterminatedComment`; `1.2.3`/`12a`/`--5`/`.`/`+`/`1-2` → `.BadNumber`; overflow/long numbers → `.NumberOverflow`/`.NumberTooLong`; inline failures → `.BadInlineImage` / `.Scan`; `\x01`, `\xff` → `.UnexpectedByte`; `{ }`, `>`, `)` → `.UnexpectedDelimiter`; all asserted via `tokenize_err` specific variants; suite completes 58/58 (no trap) |
+| W1.1b-14 | PASS | Limits: `MAX_NUMBER_CHARS=64` (65 digits → `.NumberTooLong`), `MAX_NAME_BYTES=1_048_576` (1 MiB+ name → `.TokenTooLarge`), `MAX_INLINE_PARAMS=128` (129 pairs → `.TokenTooLarge`), `MAX_INLINE_DEPTH=16` (20 nested `[` → `.InlineNesting`); `MAX_STRING_BYTES`, `MAX_INLINE_BYTES`, `MAX_INLINE_ARRAY`, `MAX_TOKENS` enforced in code and checked bounds; no unbounded alloc/trap observed |
+| W1.1b-15 | PASS | Offsets: token spans asserted for `1 2.5 /Nm (hi) [true] q` (`(0,1) (2,5) (6,9) (10,14) (15,16) (16,20) (20,21) (22,23)`); escaped string `(a\nb)` span `(0,6)`; iterator `position()` = 4 after `q   ` and `data.len()` at EOF; inline token/payload offsets asserted in all inline tests |
+| W1.1b-16 | PASS | Scope fence: no `interp/`, `dl/`, `raster/`, `fonts/`, `images/`, `patterns/`, `page/`, `view/`, `tools/fixtures`, `tests/fixtures`, `tests/golden`; `Dep {` count 6; `main.blood` usage stub unchanged; archive 44 files = tree at pin (previous 38 + content 2 + report 1 + round-2 briefs 2 + coordinator VERIFICATION 1); no PDFs/binaries/scratch |
+| W1.1b-17 | PASS | `grep '/\*'`, `'let mut'`, `'::'` in content files → 0 hits; `blood check`/`lint` clean; code review: owned `Vec<u8>` payload/token data, `[u8]` input, typed `fails` Error enum, no `String`/`as`, no silent failures, sentence-style test titles |
+
+### Defects / findings
+
+No new defects (V-2+ not opened). **V-1 CLOSED** at `0a5c5f4`: P1-R19 clarified reversed-order rectangles normalize via min/max; commit `182e7ce` pins it in `doc/doc_tests.blood` test `doc normalizes reversed corner order rectangles` (reversed MediaBox `[300 400 0 0]` → `Rect 0,0,300,400`; reversed CropBox `[200 150 100 50]` → `Rect 100,50,200,150`), test passes. Open counts at `0a5c5f4`: P0 = 0, P1 = 0, P2 = 0.
+
+### Substance review
+
+Assertions are real and specific: exact token sequences, numeric values, decoded string bytes, token offset tuples, inline payload bytes/offsets/param key-value pairs, and error variants through a single `tokenize_err` helper (no silent catches). The operator round-trip is table-driven over all 73 `OperatorId`s — every Tier-1 operator in PLAN §4.1 is emitted, tokenized, and compared in order with an inline image inserted at the `BI` position; canonical spellings were cross-checked against the PDF operator list in code (`'`/`"`/`T*`/`f*`/`W*`/`d0`/`d1` etc. present). Inline images genuinely test the distinction between paths: known-length `/L 7` with payload containing literal ` EI ` bytes, `/Length 0` with nested dict params, heuristic raw strip, literal `EI` bytes at payload start, and an embedded ` EI ` with invalid continuation; payloads are owned copies and `/L`/`/Length` reject negative/non-int values (R20). Unknown operators are recorded tokens (`unknown = true`, `.Operator(.Unknown(bytes))`) and counted via `count_unknown_operators`, with the following stream tokenized normally. Malformed inputs cover unterminated literal/hex/comment, strict numbers, garbage bytes, unexpected delimiters, and malformed inline dictionaries with specific variants; nesting/param/name/number limits are exercised and the code bounds all allocations and indices (checked arithmetic, guarded slices). Minor observations (not defects, no impact at 1.1b): octal `\ddd` > 255 masking (R20) is implemented (`& 255`) but only `\377` is in the suite; `MAX_STRING_BYTES`, `MAX_INLINE_BYTES`, `MAX_INLINE_ARRAY` and `MAX_TOKENS` are enforced in code but not boundary-tested (`MAX_TOKENS` per R20); `UnclosedArray`/`UnclosedDict` are reachable at EOF but the malformed-inline tests assert `.BadInlineImage`/`.Scan` instead; `MAX_INLINE_PARAMS=128` effectively caps at 127 pairs because the loop-top check runs before reading `ID` (conservative off-by-one; docs say 128); and the operator round-trip drives spelling from `operator_name`, so spelling errors would rely on code review (none found) — the table test adds the independent `'`/`"` assertions.
