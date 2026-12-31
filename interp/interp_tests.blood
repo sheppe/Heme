@@ -1,0 +1,832 @@
+namespace heme.interp
+
+// --------------------------------------------------------------------------- //
+// Test PDF builder (classic xref, uncompressed streams)
+// --------------------------------------------------------------------------- //
+
+priv struct Builder {
+    bodies: Vec<Vec<u8>>
+}
+
+priv fn Builder.new() -> Builder {
+    Builder { bodies: Vec.new() }
+}
+
+priv fn Builder.reserve(mut b: Builder) -> u64 {
+    b.bodies.push(Vec.new())
+    b.bodies.len()
+}
+
+priv fn Builder.set(mut b: Builder, n: u64, body: [u8]) {
+    if n >= 1u64 && n <= b.bodies.len() {
+        b.bodies[n - 1u64] = body.to_vec()
+    }
+}
+
+priv fn Builder.add(mut b: Builder, body: [u8]) -> u64 {
+    let n = b.reserve()
+    b.set(n, body)
+    n
+}
+
+priv fn push_pad10(mut out: std.bytes.Bytes, v: u64) {
+    let div: u64 = 1_000_000_000u64
+    let rem = v
+    let d = div
+    let zero: u8 = '0'
+    while d > 0u64 {
+        let digit = rem / d
+        out.push_byte(zero + digit.to_u8())
+        rem = rem % d
+        d /= 10u64
+    }
+}
+
+priv fn Builder.finish(b: Builder, root: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let n = b.bodies.len()
+    let offsets: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    for i in 0u64..n {
+        offsets[i + 1u64] = out.len()
+        out.push_u64(i + 1u64)
+        out.push_str(" 0 obj\n")
+        if b.bodies.get_cloned(i) is .Some(body) {
+            out.push_bytes(body.view_of())
+        }
+        out.push_str("\nendobj\n")
+    }
+    let xref_at = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(n + 1u64)
+    out.push_byte('\n')
+    out.push_str("0000000000 65535 f \n")
+    for i in 1u64..n + 1u64 {
+        push_pad10(mut out, offsets.get_cloned(i) ?? 0u64)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(n + 1u64)
+    out.push_str(" /Root ")
+    out.push_u64(root)
+    out.push_str(" 0 R >>\nstartxref\n")
+    out.push_u64(xref_at)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn stream_obj(data: [u8]) -> Vec<u8> {
+    stream_obj_extra(b"", data)
+}
+
+priv fn stream_obj_extra(extra: [u8], data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Length ")
+    out.push_u64(data.len())
+    if extra.len() > 0u64 {
+        out.push_byte(' ')
+        out.push_bytes(extra)
+    }
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream")
+    out.into_vec()
+}
+
+priv fn with_ref(prefix: str, n: u64, suffix: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    out.push_u64(n)
+    out.push_str(suffix)
+    out.into_vec()
+}
+
+priv fn finish_simple(mut b: Builder, content: [u8], resources: [u8]) -> Vec<u8> {
+    let catalog = b.reserve()
+    let pages = b.reserve()
+    let page = b.reserve()
+    let c = b.add(stream_obj(content))
+    let pbody = std.bytes.Bytes.new()
+    pbody.push_str("<< /Type /Page /Parent ")
+    pbody.push_u64(pages)
+    pbody.push_str(" 0 R /MediaBox [0 0 200 150] /Contents ")
+    pbody.push_u64(c)
+    pbody.push_str(" 0 R /Resources ")
+    if resources.len() > 0u64 {
+        pbody.push_bytes(resources)
+    } else {
+        pbody.push_str("<< >>")
+    }
+    pbody.push_str(" >>")
+    b.set(page, pbody.view_of())
+    let pg = std.bytes.Bytes.new()
+    pg.push_str("<< /Type /Pages /Kids [")
+    pg.push_u64(page)
+    pg.push_str(" 0 R] /Count 1 >>")
+    b.set(pages, pg.view_of())
+    let cat = std.bytes.Bytes.new()
+    cat.push_str("<< /Type /Catalog /Pages ")
+    cat.push_u64(pages)
+    cat.push_str(" 0 R >>")
+    b.set(catalog, cat.view_of())
+    b.finish(catalog)
+}
+
+priv fn interpret_pdf(pdf: [u8], page: u64) -> heme.dl.DisplayList fails { Error } {
+    let doc = heme.doc.open(pdf) catch { err => fail .Doc { err: err } }
+    interpret_page(mut doc, page)?
+}
+
+priv fn content_dl(content: [u8], resources: [u8]) -> heme.dl.DisplayList fails { Error } {
+    let b = Builder.new()
+    let pdf = finish_simple(mut b, content, resources)
+    interpret_pdf(pdf.view_of(), 0u64)?
+}
+
+priv fn run_with_builder(mut b: Builder, content: [u8], resources: [u8], page: u64) -> heme.dl.DisplayList fails { Error } {
+    let pdf = finish_simple(mut b, content, resources)
+    interpret_pdf(pdf.view_of(), page)?
+}
+
+priv fn interp_err(pdf: [u8], page: u64) -> Option<Error> {
+    try {
+        let _ = interpret_pdf(pdf, page)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn content_err(content: [u8], resources: [u8]) -> Option<Error> {
+    try {
+        let _ = content_dl(content, resources)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn op_tag(op: heme.dl.Op) -> u8 {
+    match op {
+        .Save => 1u8,
+        .Restore => 2u8,
+        .MoveTo { .. } => 3u8,
+        .LineTo { .. } => 4u8,
+        .CurveTo { .. } => 5u8,
+        .Rect { .. } => 6u8,
+        .ClosePath => 7u8,
+        .Fill { .. } => 8u8,
+        .Stroke { .. } => 9u8,
+        .FillStroke { .. } => 10u8,
+        .ClipOnly { .. } => 11u8,
+        .EndPath => 12u8,
+    }
+}
+
+priv fn count_ops(dl: heme.dl.DisplayList, tag: u64) -> u64 {
+    let count = 0u64
+    for i in 0u64..dl.ops.len() {
+        if dl.ops.get_cloned(i) is .Some(op) {
+            if op_tag(op).to_u64() == tag {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn op_names(dl: heme.dl.DisplayList) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..dl.ops.len() {
+        if dl.ops.get_cloned(i) is .Some(op) {
+            out.push(op_tag(op))
+        }
+    }
+    out
+}
+
+priv fn read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "tests/fixtures/synthetic/${name}.pdf"
+    let bytes = std.sys.Fs.read_regular_bounded(path, 10_000_000u64)?
+    bytes.into_vec()
+}
+
+priv fn load_fixture_dl(name: str) -> heme.dl.DisplayList needs { std.sys.Fs } fails { std.sys.IoError, heme.doc.Error, Error } {
+    let raw = read_fixture(name)?
+    let doc = heme.doc.open(raw.view_of())?
+    interpret_page(mut doc, 0u64)?
+}
+
+// --------------------------------------------------------------------------- //
+// Core operator tests
+// --------------------------------------------------------------------------- //
+
+test "interpreter maps path operators to display list geometry" {
+    let dl = content_dl(b"10 20 m 30 40 l 1 2 3 4 5 6 c 7 8 9 10 v 11 12 13 14 y 100 110 20 30 re h", b"")?
+    assert dl.unknown_ops == 0u64 && dl.malformed_ops == 0u64
+    assert op_names(dl) == [3u8, 4u8, 5u8, 5u8, 5u8, 6u8, 7u8]
+    if dl.ops.get_cloned(0) is .Some(.MoveTo { x, y }) {
+        assert x == 10.0 && y == 20.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(2) is .Some(.CurveTo { x1, y1, x2, y2, x3, y3 }) {
+        assert x1 == 1.0 && y1 == 2.0 && x2 == 3.0 && y2 == 4.0 && x3 == 5.0 && y3 == 6.0
+    } else {
+        assert false
+    }
+    // v: control1 = current point (5,6), control2 = (7,8), end = (9,10)
+    if dl.ops.get_cloned(3) is .Some(.CurveTo { x1, y1, x2, y2, x3, y3 }) {
+        assert x1 == 5.0 && y1 == 6.0 && x2 == 7.0 && y2 == 8.0 && x3 == 9.0 && y3 == 10.0
+    } else {
+        assert false
+    }
+    // y: control1 = (11,12), control2 = end = (13,14)
+    if dl.ops.get_cloned(4) is .Some(.CurveTo { x1, y1, x2, y2, x3, y3 }) {
+        assert x1 == 11.0 && y1 == 12.0 && x2 == 13.0 && y2 == 14.0 && x3 == 13.0 && y3 == 14.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(5) is .Some(.Rect { x, y, w, h }) {
+        assert x == 100.0 && y == 110.0 && w == 20.0 && h == 30.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(6) is .Some(.ClosePath) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "interpreter maps fill stroke fillstroke close and end path variants" {
+    let dl = content_dl(b"0 0 5 5 re f 0 0 5 5 re F 0 0 5 5 re f* 0 0 5 5 re B 0 0 5 5 re B* 0 0 5 5 re b 0 0 5 5 re b* 0 0 5 5 re S 0 0 5 5 re s 0 0 5 5 re n", b"")?
+    assert dl.malformed_ops == 0u64
+    assert count_ops(dl, 8u64) == 3u64   // f, F, f*
+    assert count_ops(dl, 10u64) == 4u64  // B, B*, b, b*
+    assert count_ops(dl, 9u64) == 2u64   // S, s
+    assert count_ops(dl, 12u64) == 1u64  // n -> EndPath
+    assert count_ops(dl, 7u64) == 3u64   // b, b*, s close subpath
+    let i = 0u64
+    for j in 0u64..dl.ops.len() {
+        if dl.ops.get_cloned(j) is .Some(op) {
+            if op_tag(op) == 8u8 {
+                match op {
+                    .Fill { rule, .. } => {
+                        if i == 0u64 || i == 1u64 {
+                            assert rule == .NonZero
+                        } else {
+                            assert rule == .EvenOdd
+                        }
+                    },
+                    _ => assert false,
+                }
+                i += 1u64
+            }
+        }
+    }
+    assert i == 3u64
+}
+
+test "interpreter applies all device colour operators including G and K" {
+    // g / G
+    let g_dl = content_dl(b"0.5 g 0 0 5 5 re f", b"")?
+    if g_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
+        assert color.r == 0.5 && color.g == 0.5 && color.b == 0.5
+    } else {
+        assert false
+    }
+    let gs_dl = content_dl(b"0.75 G 0 0 5 5 re S", b"")?
+    if gs_dl.ops.get_cloned(1) is .Some(.Stroke { color, .. }) {
+        assert color.r == 0.75 && color.g == 0.75 && color.b == 0.75
+    } else {
+        assert false
+    }
+    // rg / RG
+    let rg_dl = content_dl(b"1 0 0 rg 0 0 5 5 re f", b"")?
+    if rg_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
+        assert color.r == 1.0 && color.g == 0.0 && color.b == 0.0
+    } else {
+        assert false
+    }
+    let RG_dl = content_dl(b"0 1 0 RG 0 0 5 5 re S", b"")?
+    if RG_dl.ops.get_cloned(1) is .Some(.Stroke { color, .. }) {
+        assert color.r == 0.0 && color.g == 1.0 && color.b == 0.0
+    } else {
+        assert false
+    }
+    // k / K: naive subtractive CMYK (P1-R23)
+    let k_dl = content_dl(b"0 1 1 0 k 0 0 5 5 re f", b"")?
+    if k_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
+        assert color.r == 1.0 && color.g == 0.0 && color.b == 0.0
+    } else {
+        assert false
+    }
+    let K_dl = content_dl(b"0 1 0 0 K 0 0 5 5 re S", b"")?
+    if K_dl.ops.get_cloned(1) is .Some(.Stroke { color, .. }) {
+        assert color.r == 1.0 && color.g == 0.0 && color.b == 1.0
+    } else {
+        assert false
+    }
+    // cs / scn DeviceRGB, CS / SCN DeviceGray, sc abbreviations and DeviceCMYK
+    let cs_dl = content_dl(b"/DeviceRGB cs 0.2 0.4 0.6 scn 0 0 5 5 re f /DeviceCMYK CS 0 1 1 0 SCN 0 0 5 5 re S", b"")?
+    assert cs_dl.skipped_ops == 0u64 && cs_dl.malformed_ops == 0u64
+    if cs_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
+        assert color.r == 0.2 && color.g == 0.4 && color.b == 0.6
+    } else {
+        assert false
+    }
+    if cs_dl.ops.get_cloned(3) is .Some(.Stroke { color, .. }) {
+        assert color.r == 1.0 && color.g == 0.0 && color.b == 0.0
+    } else {
+        assert false
+    }
+    let sc_dl = content_dl(b"/RGB cs 1 0 0 sc 0 0 5 5 re f /G CS 0.5 SC 0 0 5 5 re S", b"")?
+    if sc_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
+        assert color.r == 1.0 && color.g == 0.0 && color.b == 0.0
+    } else {
+        assert false
+    }
+    if sc_dl.ops.get_cloned(3) is .Some(.Stroke { color, .. }) {
+        assert color.r == 0.5 && color.g == 0.5 && color.b == 0.5
+    } else {
+        assert false
+    }
+    // cs resets colour to zero (black) for the new space
+    let reset_dl = content_dl(b"1 0 0 rg /DeviceRGB cs 0 0 5 5 re f", b"")?
+    if reset_dl.ops.get_cloned(1) is .Some(.Fill { color, .. }) {
+        assert color.r == 0.0 && color.g == 0.0 && color.b == 0.0
+    } else {
+        assert false
+    }
+    // unknown colour space / pattern colour -> recorded skip, stream continues
+    let bad_dl = content_dl(b"/Nope cs 1 scn 0 0 5 5 re f 1 0 0 rg 0 0 5 5 re f", b"")?
+    assert bad_dl.skipped_ops >= 2u64
+    assert count_ops(bad_dl, 8u64) == 1u64
+}
+
+test "interpreter concatenates cm and handles mid-path transform changes" {
+    let dl = content_dl(b"2 0 0 2 10 20 cm 1 2 m 4 5 l S", b"")?
+    if dl.ops.get_cloned(0) is .Some(.MoveTo { x, y }) {
+        assert x == 1.0 && y == 2.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(2) is .Some(.Stroke { ctm, .. }) {
+        assert ctm.a == 2.0 && ctm.d == 2.0 && ctm.e == 10.0 && ctm.f == 20.0
+    } else {
+        assert false
+    }
+    // cm between path construction ops: existing points stay in path space,
+    // later points are mapped back through inv(path_ctm) * current_ctm.
+    let mid = content_dl(b"1 2 m 2 0 0 2 0 0 cm 3 4 l S", b"")?
+    if mid.ops.get_cloned(0) is .Some(.MoveTo { x, y }) {
+        assert x == 1.0 && y == 2.0
+    } else {
+        assert false
+    }
+    if mid.ops.get_cloned(1) is .Some(.LineTo { x, y }) {
+        assert x == 6.0 && y == 8.0
+    } else {
+        assert false
+    }
+    if mid.ops.get_cloned(2) is .Some(.Stroke { ctm, .. }) {
+        assert ctm.a == 1.0 && ctm.e == 0.0
+    } else {
+        assert false
+    }
+    // re under an axis-aligned mid-path change expands to lines
+    let mre = content_dl(b"0 0 m 2 0 0 2 0 0 cm 0 0 1 1 re f", b"")?
+    assert count_ops(mre, 6u64) == 0u64
+    assert count_ops(mre, 3u64) == 2u64
+    assert count_ops(mre, 4u64) == 3u64
+    assert count_ops(mre, 7u64) == 1u64
+}
+
+test "interpreter applies line state and ExtGState properties" {
+    let b = Builder.new()
+    let gs = b.add(b"<< /Type /ExtGState /ca 0.5 /CA 0.25 /LW 4 /LC 1 /LJ 2 /ML 7 >>")
+    let res = with_ref("<< /ExtGState << /GS1 ", gs, " 0 R >> >>")
+    let dl = run_with_builder(mut b, b"2 w 1 J 1 j 4 M /GS1 gs 1 0 0 rg 0 0 5 5 re f 0 1 0 RG 0 0 5 5 re S", res.view_of(), 0u64)?
+    assert dl.skipped_ops == 0u64 && dl.malformed_ops == 0u64
+    if dl.ops.get_cloned(1) is .Some(.Fill { color, alpha, .. }) {
+        assert color.r == 1.0 && alpha == 0.5
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(3) is .Some(.Stroke { color, alpha, style, .. }) {
+        assert color.g == 1.0 && alpha == 0.25
+        assert style.width == 4.0 && style.cap == .Round && style.join == .Bevel && style.miter == 7.0
+    } else {
+        assert false
+    }
+    // line state operators alone
+    let ls = content_dl(b"3 w 0 J 0 j 2.5 M 0 0 5 5 re S", b"")?
+    if ls.ops.get_cloned(1) is .Some(.Stroke { style, .. }) {
+        assert style.width == 3.0 && style.cap == .Butt && style.join == .Miter && style.miter == 2.5
+    } else {
+        assert false
+    }
+    // w clamps negative to 0; M clamps below 1; bad J counts malformed and keeps state
+    let cl = content_dl(b"-4 w 0.5 M 9 J 0 0 5 5 re S", b"")?
+    assert cl.malformed_ops == 1u64
+    if cl.ops.get_cloned(1) is .Some(.Stroke { style, .. }) {
+        assert style.width == 0.0 && style.miter == 1.0 && style.cap == .Butt
+    } else {
+        assert false
+    }
+    // unsupported ExtGState keys (BM, SMask, D) are recorded skips; unknown name too
+    let b2 = Builder.new()
+    let gs2 = b2.add(b"<< /Type /ExtGState /BM /Multiply /SMask << /S /Luminosity >> /D [[1 2] 0] >>")
+    let res2 = with_ref("<< /ExtGState << /GS1 ", gs2, " 0 R >> >>")
+    let sk = run_with_builder(mut b2, b"/GS1 gs /Missing gs 0 0 5 5 re f", res2.view_of(), 0u64)?
+    assert sk.skipped_ops == 4u64
+    assert count_ops(sk, 8u64) == 1u64
+}
+
+test "interpreter implements clip semantics including clip at paint" {
+    // W n -> ClipOnly
+    let a = content_dl(b"10 10 20 20 re W n", b"")?
+    assert op_names(a) == [6u8, 11u8]
+    if a.ops.get_cloned(1) is .Some(.ClipOnly { rule, ctm }) {
+        assert rule == .NonZero && ctm.a == 1.0
+    } else {
+        assert false
+    }
+    // W* followed by f -> Fill with clip Some(EvenOdd)
+    let b = content_dl(b"10 10 20 20 re W* 0 0 100 100 re f", b"")?
+    if b.ops.get_cloned(2) is .Some(.Fill { rule, clip, .. }) {
+        assert rule == .NonZero && clip == .Some(.EvenOdd)
+    } else {
+        assert false
+    }
+    // W followed by S -> Stroke with clip
+    let c = content_dl(b"10 10 20 20 re W 0 0 m 10 10 l S", b"")?
+    if c.ops.get_cloned(3) is .Some(.Stroke { clip, .. }) {
+        assert clip == .Some(.NonZero)
+    } else {
+        assert false
+    }
+    // W n does not paint; next path has no pending clip
+    let d = content_dl(b"10 10 20 20 re W n 0 0 5 5 re f", b"")?
+    assert count_ops(d, 11u64) == 1u64
+    if d.ops.get_cloned(3) is .Some(.Fill { clip, .. }) {
+        assert clip == .None
+    } else {
+        assert false
+    }
+    // B* / b* even-odd paint rule
+    let e = content_dl(b"0 0 5 5 re B*", b"")?
+    if e.ops.get_cloned(1) is .Some(.FillStroke { rule, .. }) {
+        assert rule == .EvenOdd
+    } else {
+        assert false
+    }
+}
+
+test "interpreter save and restore restores graphics state" {
+    let b = Builder.new()
+    let gs = b.add(b"<< /Type /ExtGState /ca 0.5 /CA 0.25 /LW 4 >>")
+    let res = with_ref("<< /ExtGState << /GS1 ", gs, " 0 R >> >>")
+    let dl = run_with_builder(mut b, b"q 1 0 0 rg /GS1 gs 2 0 0 2 10 0 cm 0 0 5 5 re f Q 0 0 5 5 re f 0 0 5 5 re S", res.view_of(), 0u64)?
+    assert op_names(dl) == [1u8, 6u8, 8u8, 2u8, 6u8, 8u8, 6u8, 9u8]
+    if dl.ops.get_cloned(2) is .Some(.Fill { color, alpha, ctm, .. }) {
+        assert color.r == 1.0 && alpha == 0.5 && ctm.a == 2.0 && ctm.e == 10.0
+    } else {
+        assert false
+    }
+    // after Q: default black, alpha 1, identity ctm, default line state
+    if dl.ops.get_cloned(5) is .Some(.Fill { color, alpha, ctm, .. }) {
+        assert color.r == 0.0 && color.g == 0.0 && color.b == 0.0 && alpha == 1.0 && ctm.a == 1.0 && ctm.e == 0.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(7) is .Some(.Stroke { alpha, style, .. }) {
+        assert alpha == 1.0 && style.width == 1.0
+    } else {
+        assert false
+    }
+}
+
+test "interpreter skips text marked inline and unknown operators with counters" {
+    let dl = content_dl(b"BT /F1 12 Tf 10 10 Td (hi) Tj ET /Span << /Lang (en) >> BDC 0 0 5 5 re f EMC zz 4 5 unknownop /GS0 gs 0 0 5 5 re f", b"")?
+    // 7 text ops (BT Tf Td Tj ET) + BDC/BMC/EMC ignored + zz/unknownop unknown +
+    // gs missing -> skipped
+    assert dl.unknown_ops == 2u64
+    assert dl.skipped_ops == 6u64
+    assert dl.malformed_ops == 0u64
+    assert count_ops(dl, 8u64) == 2u64
+    // dash and sh recorded skips; ri/i/BX/EX/d0/d1 ignored
+    let sk = content_dl(b"q [3 2] 0 d 0 0 5 5 re f 0 0 5 5 re sh zz /RelativeColorimetric ri 0.5 i BX EX 80 0 d0 ", b"")?
+    assert sk.unknown_ops == 1u64
+    assert sk.skipped_ops == 2u64
+    // inline image token is skipped and counted
+    let il = content_dl(b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI 0 0 5 5 re f", b"")?
+    assert il.skipped_ops == 1u64
+    assert count_ops(il, 8u64) == 1u64
+}
+
+test "interpreter recovers malformed operand sequences without trapping" {
+    // stack underflow on cm: counted, cm skipped, later fill still lands
+    let a = content_dl(b"1 0 0 1 0 cm 0 0 5 5 re f", b"")?
+    assert a.malformed_ops == 1u64
+    assert count_ops(a, 8u64) == 1u64
+    if a.ops.get_cloned(1) is .Some(.Fill { ctm, .. }) {
+        assert ctm.a == 1.0 && ctm.e == 0.0
+    } else {
+        assert false
+    }
+    // wrong operand type
+    let b = content_dl(b"/Name cm 0 0 5 5 re f", b"")?
+    assert b.malformed_ops == 1u64
+    assert count_ops(b, 8u64) == 1u64
+    // extra operands before zero-arg paint: paint skipped, stream continues
+    let c = content_dl(b"0 0 5 5 re 1 2 f 0 0 5 5 re f", b"")?
+    assert c.malformed_ops == 1u64
+    assert count_ops(c, 8u64) == 1u64
+    // l without m
+    let d = content_dl(b"1 2 l 0 0 5 5 re f", b"")?
+    assert d.malformed_ops == 1u64
+    assert count_ops(d, 8u64) == 1u64
+    // unbalanced Q
+    let e = content_dl(b"Q 0 0 5 5 re f", b"")?
+    assert e.malformed_ops == 1u64
+    assert count_ops(e, 8u64) == 1u64
+    // unbalanced q at end balanced by Restore ops and counted
+    let f = content_dl(b"q 0 0 5 5 re f", b"")?
+    assert f.malformed_ops == 1u64
+    assert count_ops(f, 1u64) == 1u64 && count_ops(f, 2u64) == 1u64
+    // operator inside array / unmatched closer / unclosed array at EOF
+    let g = content_dl(b"[1 0 0 rg 0 0 5 5 re f", b"")?
+    assert g.malformed_ops >= 1u64
+    // operand overflow: > MAX_OPERANDS numbers then an operator
+    let ob = std.bytes.Bytes.new()
+    for _ in 0u64..300u64 {
+        ob.push_str("1 ")
+    }
+    ob.push_str("f 0 0 5 5 re f")
+    let h = content_dl(ob.view_of(), b"")?
+    assert h.malformed_ops >= 1u64
+    assert count_ops(h, 8u64) == 1u64
+    // container nesting overflow
+    let nb = std.bytes.Bytes.new()
+    for _ in 0u64..40u64 {
+        nb.push_byte('[')
+    }
+    for _ in 0u64..40u64 {
+        nb.push_byte(']')
+    }
+    nb.push_str(" 0 0 5 5 re f")
+    let i = content_dl(nb.view_of(), b"")?
+    assert i.malformed_ops >= 1u64
+    assert count_ops(i, 8u64) == 1u64
+    // deeply repeated q beyond MAX_STATE_DEPTH is suppressed, not a trap
+    let qb = std.bytes.Bytes.new()
+    for _ in 0u64..1030u64 {
+        qb.push_str("q ")
+    }
+    for _ in 0u64..1030u64 {
+        qb.push_str("Q ")
+    }
+    qb.push_str("0 0 5 5 re f")
+    let j = content_dl(qb.view_of(), b"")?
+    assert j.malformed_ops == 6u64
+    assert count_ops(j, 1u64) == 1024u64 && count_ops(j, 2u64) == 1024u64
+    assert count_ops(j, 8u64) == 1u64
+}
+
+test "interpreter executes form xobject with matrix bbox clip and nested resources" {
+    let b = Builder.new()
+    let f3 = b.add(stream_obj_extra(
+        b"/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
+        b"0 0 1 rg 0 0 10 10 re f",
+    ))
+    let f2_extra = std.bytes.Bytes.new()
+    f2_extra.push_str("/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Matrix [1 0 0 1 5 0] /Resources << /XObject << /F3 ")
+    f2_extra.push_u64(f3)
+    f2_extra.push_str(" 0 R >> >>")
+    let f2 = b.add(stream_obj_extra(f2_extra.view_of(), b"0 1 0 rg 0 0 20 20 re f q /F3 Do Q"))
+    let page_res = with_ref("<< /XObject << /F2 ", f2, " 0 R >> >>")
+    let dl = run_with_builder(mut b, b"1 0 0 rg q 1 0 0 1 100 50 cm /F2 Do Q 0 0 5 5 re f", page_res.view_of(), 0u64)?
+    assert dl.skipped_ops == 0u64 && dl.malformed_ops == 0u64 && dl.unknown_ops == 0u64
+    assert op_names(dl) == [1u8, 1u8, 6u8, 11u8, 6u8, 8u8, 1u8, 1u8, 6u8, 11u8, 6u8, 8u8, 2u8, 2u8, 2u8, 2u8, 6u8, 8u8]
+    assert count_ops(dl, 1u64) == 4u64 && count_ops(dl, 2u64) == 4u64
+    assert count_ops(dl, 8u64) == 3u64 && count_ops(dl, 11u64) == 2u64
+    // F2 BBox + clipped form matrix: translation = page cm (100,50) + form matrix (5,0)
+    if dl.ops.get_cloned(3) is .Some(.ClipOnly { rule, ctm }) {
+        assert rule == .NonZero && ctm.a == 1.0 && ctm.e == 105.0 && ctm.f == 50.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(2) is .Some(.Rect { x, y, w, h }) {
+        assert x == 0.0 && y == 0.0 && w == 20.0 && h == 20.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(8) is .Some(.Rect { w, h, .. }) {
+        assert w == 10.0 && h == 10.0
+    } else {
+        assert false
+    }
+    // form colour isolation: green inside, blue nested, final page fill stays red
+    if dl.ops.get_cloned(5) is .Some(.Fill { color, ctm, .. }) {
+        assert color.g == 1.0 && color.r == 0.0 && ctm.e == 105.0 && ctm.f == 50.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(11) is .Some(.Fill { color, ctm, .. }) {
+        assert color.b == 1.0 && color.r == 0.0 && ctm.e == 105.0 && ctm.f == 50.0
+    } else {
+        assert false
+    }
+    if dl.ops.get_cloned(17) is .Some(.Fill { color, ctm, .. }) {
+        assert color.r == 1.0 && color.b == 0.0 && ctm.e == 0.0
+    } else {
+        assert false
+    }
+}
+
+test "interpreter limits nested form recursion and records skip" {
+    let b = Builder.new()
+    let form_id = b.reserve()
+    let extra = std.bytes.Bytes.new()
+    extra.push_str("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /Self ")
+    extra.push_u64(form_id)
+    extra.push_str(" 0 R >> >>")
+    b.set(form_id, stream_obj_extra(extra.view_of(), b"/Self Do").view_of())
+    let page_res = with_ref("<< /XObject << /Self ", form_id, " 0 R >> >>")
+    let dl = run_with_builder(mut b, b"/Self Do", page_res.view_of(), 0u64)?
+    assert dl.skipped_ops == 1u64
+    assert dl.malformed_ops == 0u64
+    assert dl.ops.len() == 48u64
+    assert count_ops(dl, 1u64) == 12u64 && count_ops(dl, 2u64) == 12u64
+    assert count_ops(dl, 11u64) == 12u64
+}
+
+test "interpreter records missing image and malformed forms and continues" {
+    // missing XObject resource
+    let a = content_dl(b"/Nope Do 0 0 5 5 re f", b"")?
+    assert a.skipped_ops == 1u64 && count_ops(a, 8u64) == 1u64
+    // Image XObject subtype is skipped in 1.2a
+    let b = Builder.new()
+    let img = b.add(stream_obj_extra(
+        b"/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        b"\x00",
+    ))
+    let res = with_ref("<< /XObject << /Im0 ", img, " 0 R >> >>")
+    let bi = run_with_builder(mut b, b"/Im0 Do 0 0 5 5 re f", res.view_of(), 0u64)?
+    assert bi.skipped_ops == 1u64 && count_ops(bi, 8u64) == 1u64
+    // Form missing BBox -> skipped form, page continues
+    let b2 = Builder.new()
+    let badf = b2.add(stream_obj_extra(b"/Type /XObject /Subtype /Form", b"0 0 5 5 re f"))
+    let res2 = with_ref("<< /XObject << /Bad ", badf, " 0 R >> >>")
+    let bo = run_with_builder(mut b2, b"/Bad Do 0 0 5 5 re f", res2.view_of(), 0u64)?
+    assert bo.skipped_ops == 1u64 && count_ops(bo, 8u64) == 1u64
+    // Form content that fails tokenization is recorded malformed, page continues
+    let b3 = Builder.new()
+    let badf2 = b3.add(stream_obj_extra(
+        b"/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+        b"(unterminated",
+    ))
+    let res3 = with_ref("<< /XObject << /Bad ", badf2, " 0 R >> >>")
+    let mal = run_with_builder(mut b3, b"/Bad Do 0 0 5 5 re f", res3.view_of(), 0u64)?
+    assert mal.malformed_ops == 1u64 && count_ops(mal, 8u64) == 1u64
+    // Form with unbalanced q is balanced on exit and counted
+    let b4 = Builder.new()
+    let qf = b4.add(stream_obj_extra(
+        b"/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+        b"q",
+    ))
+    let res4 = with_ref("<< /XObject << /Q ", qf, " 0 R >> >>")
+    let un = run_with_builder(mut b4, b"/Q Do 0 0 5 5 re f", res4.view_of(), 0u64)?
+    assert un.malformed_ops == 1u64
+    assert count_ops(un, 1u64) == count_ops(un, 2u64)
+    // Form with /Group records skip but still executes
+    let b5 = Builder.new()
+    let gf = b5.add(stream_obj_extra(
+        b"/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency /I true >>",
+        b"0 1 0 rg 0 0 10 10 re f",
+    ))
+    let res5 = with_ref("<< /XObject << /G ", gf, " 0 R >> >>")
+    let gr = run_with_builder(mut b5, b"/G Do", res5.view_of(), 0u64)?
+    assert gr.skipped_ops == 1u64 && count_ops(gr, 8u64) == 1u64
+}
+
+test "interpreter output is deterministic and golden hash is pinned" {
+    let content = b"q 2 0 0 2 10 20 cm 1 0 0 rg 0 0 5 5 re f 0 1 0 RG 2 w 0 0 m 10 10 l S Q"
+    let dl = content_dl(content, b"")?
+    let enc1 = heme.dl.encode(dl)
+    let enc2 = heme.dl.encode(dl)
+    assert std.bytes.eq(enc1, enc2)
+    let hash = std.enc.hex_32(std.hash.blake3(enc1))
+    assert hash == "f74cb95d3f8259bdd50066b0d1e9099ed99515644460ab3bdfd20e3f799a918d"
+    assert enc1.len() == 358u64
+    let dl2 = content_dl(content, b"")?
+    assert std.bytes.eq(enc1, heme.dl.encode(dl2))
+}
+
+test "interpreter reads page geometry metadata and unknown ops from page-boxes-robust" {
+    provide { std.sys.SystemFs } {
+        let raw = read_fixture("page-boxes-robust")?
+        let doc = heme.doc.open(raw.view_of())?
+        let p1 = interpret_page(mut doc, 0u64)?
+        assert p1.media.x0 == 0.0 && p1.media.x1 == 300.0 && p1.media.y1 == 200.0
+        assert p1.crop.x0 == 20.0 && p1.crop.y0 == 30.0 && p1.crop.x1 == 200.0 && p1.crop.y1 == 150.0
+        assert p1.rotate == 0u16
+        assert count_ops(p1, 8u64) == 3u64
+        let p2 = interpret_page(mut doc, 1u64)?
+        assert p2.rotate == 90u16
+        assert p2.media.x1 == 200.0 && p2.media.y1 == 150.0
+        assert p2.crop.x1 == 200.0
+        assert count_ops(p2, 8u64) == 3u64
+    }
+}
+
+test "interpreter spot checks committed fixtures" {
+    provide { std.sys.SystemFs } {
+        let paths = load_fixture_dl("paths-basic")?
+        assert paths.skipped_ops == 0u64 && paths.unknown_ops == 0u64 && paths.malformed_ops == 0u64
+        assert paths.ops.len() == 39u64
+        assert count_ops(paths, 6u64) == 8u64 && count_ops(paths, 7u64) == 6u64
+        assert count_ops(paths, 8u64) == 5u64 && count_ops(paths, 9u64) == 2u64 && count_ops(paths, 10u64) == 4u64
+        let paths_enc = heme.dl.encode(paths)
+        assert std.enc.hex_32(std.hash.blake3(paths_enc)) == "75e2a874b2a5ef6937e303ce728c3cdf942505a5725f8eb6147e8241467f1c65"
+        let clips = load_fixture_dl("clips")?
+        // 5 text ops + 1 image Do are recorded skips; clips/paint resolve normally
+        assert clips.skipped_ops == 6u64 && clips.unknown_ops == 0u64 && clips.malformed_ops == 0u64
+        assert clips.ops.len() == 41u64
+        assert count_ops(clips, 1u64) == 7u64 && count_ops(clips, 2u64) == 7u64
+        assert count_ops(clips, 11u64) == 7u64 && count_ops(clips, 8u64) == 5u64
+        assert count_ops(clips, 6u64) == 14u64
+        assert std.enc.hex_32(std.hash.blake3(heme.dl.encode(clips))) == "c5d626be0c125483bcb1cd40b6bdd816222e1f71f1a29ab50dcfb613084abfb9"
+        let colour = load_fixture_dl("colour-alpha")?
+        assert colour.skipped_ops == 0u64 && colour.unknown_ops == 0u64 && colour.malformed_ops == 0u64
+        assert colour.ops.len() == 25u64
+        assert count_ops(colour, 1u64) == 3u64 && count_ops(colour, 2u64) == 3u64
+        assert count_ops(colour, 8u64) == 8u64 && count_ops(colour, 9u64) == 1u64
+        assert std.enc.hex_32(std.hash.blake3(heme.dl.encode(colour))) == "8b4f75c961f9ac376e0a469f0715f549c3dd2434035be300485699be8be23b4f"
+        // colour-alpha: 3 half-alpha fills (ca 0.5) and 3 red fills (rg, CMYK k, 50% red)
+        let half_fills = 0u64
+        let red_fills = 0u64
+        for i in 0u64..colour.ops.len() {
+            if colour.ops.get_cloned(i) is .Some(.Fill { color, alpha, .. }) {
+                if alpha == 0.5 {
+                    half_fills += 1u64
+                }
+                if color.r == 1.0 && color.g == 0.0 && color.b == 0.0 {
+                    red_fills += 1u64
+                }
+            }
+        }
+        assert half_fills == 3u64 && red_fills == 3u64
+        let forms = load_fixture_dl("forms-xobject")?
+        assert forms.skipped_ops == 0u64 && forms.unknown_ops == 0u64 && forms.malformed_ops == 0u64
+        assert forms.ops.len() == 26u64
+        assert count_ops(forms, 1u64) == 6u64 && count_ops(forms, 2u64) == 6u64
+        assert count_ops(forms, 6u64) == 7u64 && count_ops(forms, 8u64) == 4u64 && count_ops(forms, 11u64) == 3u64
+        assert std.enc.hex_32(std.hash.blake3(heme.dl.encode(forms))) == "0ba5d80d52eb51a3ed7966674b9af4bebef56baec0fd640534a99d9c3e1095fc"
+        // determinism: interpreting a fixture twice gives identical bytes
+        assert std.bytes.eq(paths_enc, heme.dl.encode(load_fixture_dl("paths-basic")?))
+    }
+}
+
+test "interpreter fails structurally on malformed page content" {
+    let b = Builder.new()
+    let pdf = finish_simple(mut b, b"(unterminated", b"")
+    assert interp_err(pdf.view_of(), 0u64) is .Some(.Content { .. })
+}
+
+test "interpreter inherits parent resources and isolates form graphics state" {
+    // Inner form draws green; outer form has no /Resources and inherits the
+    // page dictionary, so /Inner resolves. Page stroke after Do keeps width 1.
+    let b = Builder.new()
+    let inner = b.add(stream_obj_extra(
+        b"/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+        b"0 1 0 rg 0 0 10 10 re f",
+    ))
+    let outer_extra = std.bytes.Bytes.new()
+    outer_extra.push_str("/Type /XObject /Subtype /Form /BBox [0 0 20 20]")
+    let outer = b.add(stream_obj_extra(outer_extra.view_of(), b"4 w /Inner Do"))
+    let res2 = std.bytes.Bytes.new()
+    res2.push_str("<< /XObject << /Outer ")
+    res2.push_u64(outer)
+    res2.push_str(" 0 R /Inner ")
+    res2.push_u64(inner)
+    res2.push_str(" 0 R >> >>")
+    let dl = run_with_builder(mut b, b"/Outer Do 0 0 5 5 re S", res2.view_of(), 0u64)?
+    assert dl.malformed_ops == 0u64 && dl.skipped_ops == 0u64
+    assert count_ops(dl, 8u64) == 1u64 && count_ops(dl, 9u64) == 1u64
+    if dl.ops.get_cloned(dl.ops.len() - 1u64) is .Some(.Stroke { style, alpha, .. }) {
+        assert style.width == 1.0 && alpha == 1.0
+    } else {
+        assert false
+    }
+}
+
+test "interpreter skips every text sh and marked content operator without error" {
+    let c = std.bytes.Bytes.new()
+    c.push_str("BT /F1 12 Tf 1 0 0 1 0 0 Tm 10 20 Td 0 -20 TD 0 -10 T* 12 TL ")
+    c.push_str("1 Tc 2 Tw 50 Tz 3 Ts 0 Tr (x) Tj [(x) -20 (y)] TJ (x) ' 1 2 (x) \" ET ")
+    c.push_str("/Tag BMC /Tag EMC /Tag DP /Tag MP 80 0 d0 80 0 0 0 10 10 d1 ")
+    c.push_str("/Sh0 sh 0 0 5 5 re f")
+    let dl = content_dl(c.view_of(), b"")?
+    assert dl.unknown_ops == 0u64 && dl.malformed_ops == 0u64
+    assert dl.skipped_ops == 18u64
+    assert count_ops(dl, 8u64) == 1u64
+}
