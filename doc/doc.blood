@@ -1,0 +1,742 @@
+namespace heme.doc
+
+/// Maximum decoded bytes accepted for a page's assembled content stream.
+pub const MAX_CONTENT_BYTES: u64 = 134_217_728
+
+/// Page box in PDF user-space units, normalized so `x0 < x1` and `y0 < y1`.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+/// Cheap page index entry (index is 0-based).
+@derive(Copy, Eq, Show)
+pub struct PageEntry {
+    pub index: u64
+    pub obj_num: u32
+    pub gen: u16
+}
+
+/// A stream object's dictionary id and raw payload span inside the document bytes.
+@derive(Copy, Eq, Show)
+pub struct StreamParts {
+    pub dict: pdf.ObjId
+    pub start: u64
+    pub len: u64
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Pdf { err: pdf.Error },
+    Filter { err: heme.filters.Error },
+    PageOutOfRange { index: u64, count: u64 },
+    MissingMediaBox { page: u64 },
+    InvalidBox { page: u64 },
+    InvalidNumber { what: u8 },
+    InvalidName { what: u8 },
+    InvalidArray { what: u8 },
+    InvalidResources { page: u64 },
+    InvalidResource { what: u8 },
+    InvalidContents { page: u64 },
+    InvalidFilter { what: u8 },
+    BadDecodeParms { what: u8 },
+    BadEarlyChange { value: u64 },
+    NotAStream,
+    BadStream { what: u8 },
+    LimitExceeded { limit: u64 },
+}
+
+pub fn format_error(e: Error) -> str {
+    match e {
+        .Pdf { err } => "pdf: ${pdf.format_pdf_error(err)}",
+        .Filter { err } => "filter: ${heme.filters.format_error(err)}",
+        .PageOutOfRange { index, count } => "page index $index out of range (count $count)",
+        .MissingMediaBox { page } => "page $page has no MediaBox",
+        .InvalidBox { page } => "page $page has an invalid box",
+        .InvalidNumber { what } => "invalid numeric object (code $what)",
+        .InvalidName { what } => "expected a name (code $what)",
+        .InvalidArray { what } => "expected an array (code $what)",
+        .InvalidResources { page } => "page $page has invalid Resources",
+        .InvalidResource { what } => "invalid resource dictionary (code $what)",
+        .InvalidContents { page } => "page $page has invalid Contents",
+        .InvalidFilter { what } => "invalid /Filter entry (code $what)",
+        .BadDecodeParms { what } => "invalid /DecodeParms (code $what)",
+        .BadEarlyChange { value } => "invalid LZW /EarlyChange $value",
+        .NotAStream => "object is not a stream",
+        .BadStream { what } => "invalid stream object (code $what)",
+        .LimitExceeded { limit } => "document limit exceeded ($limit bytes)",
+    }
+}
+
+/// Parsed PDF document: owns the file bytes and the `pdf` parser state plus the
+/// collected page tree. Every method treats the bytes as hostile input and reports
+/// malformed data as `Error` values.
+pub struct Document {
+    data: Vec<u8>
+    pdf_doc: pdf.Doc
+    pages: Vec<pdf.PageInfo>
+}
+
+/// Parses the file header/xref chain and walks the page tree eagerly.
+pub fn open(data: [u8]) -> Document fails { Error } {
+    if data.len() > pdf.MAX_FILE_SIZE {
+        fail .LimitExceeded { limit: pdf.MAX_FILE_SIZE }
+    }
+    let doc = pdf.parse_doc(data) catch { err => fail .Pdf { err } }
+    let pages = pdf.collect_pages(data, mut doc) catch { err => fail .Pdf { err } }
+    let bytes = Vec.with_capacity(data.len())
+    bytes.push_bytes(data)
+    Document { data: move bytes, pdf_doc: doc, pages: move pages }
+}
+
+pub fn Document.page_count(d: Document) -> u64 {
+    d.pages.len()
+}
+
+/// Page list with 0-based index and object identity.
+pub fn Document.pages(d: Document) -> Vec<PageEntry> {
+    let out = Vec.with_capacity(d.pages.len())
+    for i in 0u64..d.pages.len() {
+        if d.pages.get_view(i) is .Some(p) {
+            out.push(PageEntry { index: i, obj_num: p.obj_num, gen: p.gen })
+        }
+    }
+    out
+}
+
+pub fn Document.page_info(d: Document, index: u64) -> pdf.PageInfo fails { Error } {
+    let count = d.pages.len()
+    if index >= count {
+        fail .PageOutOfRange { index, count }
+    }
+    match d.pages.get_cloned(index) {
+        .Some(p) => p,
+        .None => fail .PageOutOfRange { index, count },
+    }
+}
+
+pub fn Document.page_object(mut d: Document, index: u64) -> pdf.ObjId fails { Error } {
+    let info = d.page_info(index)?
+    pdf.get_obj(d.data.view_of(), mut d.pdf_doc, info.obj_num) catch { err => fail .Pdf { err } }
+}
+
+/// Object id for an object number from the xref (null object when missing).
+pub fn Document.object_id(mut d: Document, obj_num: u32) -> pdf.ObjId fails { Error } {
+    pdf.get_obj(d.data.view_of(), mut d.pdf_doc, obj_num) catch { err => fail .Pdf { err } }
+}
+
+/// Raw arena object for `id` (no dereference).
+pub fn Document.obj(d: Document, id: pdf.ObjId) -> pdf.Obj {
+    pdf.arena_get(d.pdf_doc.arena, id)
+}
+
+/// Follows indirect references until a direct object (or null on a dangling ref).
+pub fn Document.deref(mut d: Document, id: pdf.ObjId) -> pdf.ObjId fails { Error } {
+    pdf.resolve_obj(d.data.view_of(), mut d.pdf_doc, id) catch { err => fail .Pdf { err } }
+}
+
+/// Direct dictionary lookup in `dict` (or the dictionary of a stream); the value
+/// is not dereferenced. Follows `/Stream.dict`, like `pdf.dict_get`.
+pub fn Document.dict_get(d: Document, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    pdf.dict_get(
+        d.data.view_of(),
+        d.pdf_doc.arena,
+        d.pdf_doc.objstm_pool.view_of(),
+        dict,
+        key,
+    )
+}
+
+/// Dictionary lookup with dereference; null values report `.None`.
+pub fn Document.dict_get_resolved(mut d: Document, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    let .Some(raw) = d.dict_get(dict, key) else {
+        return .None
+    }
+    let r = d.deref(raw)?
+    if d.obj(r) is .Null {
+        .None
+    } else {
+        .Some(r)
+    }
+}
+
+/// Dereferences `id` and copies its array elements. `.None` for null; fails when
+/// the object is neither an array nor null.
+pub fn Document.array_items(mut d: Document, id: pdf.ObjId) -> Option<Vec<pdf.ObjId>> fails { Error } {
+    let r = d.deref(id)?
+    match d.obj(r) {
+        .Array { start, len } => {
+            let items = d.pdf_doc.arena.items()
+            let total = items.len()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s > total || n > total - s {
+                fail .InvalidArray { what: 1u8 }
+            }
+            let out = Vec.with_capacity(n)
+            for i in 0u64..n {
+                out.push(items[s + i])
+            }
+            .Some(out)
+        },
+        .Null => .None,
+        _ => fail .InvalidArray { what: 2u8 },
+    }
+}
+
+priv fn Document.ids_of(d: Document, start: u32, len: u32) -> Vec<pdf.ObjId> {
+    let items = d.pdf_doc.arena.items()
+    let total = items.len()
+    let s = start.to_u64()
+    let n = len.to_u64()
+    let out = Vec.with_capacity(n)
+    if s <= total && n <= total - s {
+        for i in 0u64..n {
+            out.push(items[s + i])
+        }
+    }
+    out
+}
+
+/// Integer value (dereferenced); null reports `.None`, other types fail.
+pub fn Document.int_value(mut d: Document, id: pdf.ObjId) -> Option<i64> fails { Error } {
+    let r = d.deref(id)?
+    match d.obj(r) {
+        .Int(v) => .Some(v),
+        .Null => .None,
+        _ => fail .InvalidNumber { what: 1u8 },
+    }
+}
+
+/// Numeric value (int or real, dereferenced) as f64; rejects non-finite and
+/// absurd magnitudes. Null reports `.None`.
+pub fn Document.number_value(mut d: Document, id: pdf.ObjId) -> Option<f64> fails { Error } {
+    let r = d.deref(id)?
+    match d.obj(r) {
+        .Int(v) => {
+            let f = v.to_f64()
+            if !(f >= -1.0e15 && f <= 1.0e15) {
+                fail .InvalidNumber { what: 5u8 }
+            }
+            .Some(f)
+        },
+        .Real(sp) => {
+            let buf = std.bytes.Bytes.new()
+            pdf.push_span(
+                mut buf,
+                d.data.view_of(),
+                d.pdf_doc.arena.pool(),
+                d.pdf_doc.objstm_pool.view_of(),
+                sp,
+            )
+            let v = std.num.parse_f64_bytes(buf.view_of()) catch {
+                _ => fail .InvalidNumber { what: 2u8 },
+            }
+            if !(v >= -1.0e15 && v <= 1.0e15) {
+                fail .InvalidNumber { what: 3u8 }
+            }
+            .Some(v)
+        },
+        .Null => .None,
+        _ => fail .InvalidNumber { what: 4u8 },
+    }
+}
+
+/// Name comparison against literal bytes (dereferenced).
+pub fn Document.name_is(mut d: Document, id: pdf.ObjId, lit: [u8]) -> bool fails { Error } {
+    let r = d.deref(id)?
+    pdf.obj_is_name(
+        d.data.view_of(),
+        d.pdf_doc.arena,
+        d.pdf_doc.objstm_pool.view_of(),
+        r,
+        lit,
+    )
+}
+
+/// Owned copy of a name's decoded bytes (dereferenced); null reports `.None`.
+pub fn Document.name_bytes(mut d: Document, id: pdf.ObjId) -> Option<Vec<u8>> fails { Error } {
+    let r = d.deref(id)?
+    match d.obj(r) {
+        .Name(sp) => {
+            let buf = std.bytes.Bytes.new()
+            pdf.push_span(
+                mut buf,
+                d.data.view_of(),
+                d.pdf_doc.arena.pool(),
+                d.pdf_doc.objstm_pool.view_of(),
+                sp,
+            )
+            .Some(buf.into_vec())
+        },
+        .Null => .None,
+        _ => fail .InvalidName { what: 1u8 },
+    }
+}
+
+/// Resolves `id` to a stream object and returns its dictionary id plus bounds-checked
+/// raw payload span. `.None` when the object is null or not a stream.
+pub fn Document.stream_parts(mut d: Document, id: pdf.ObjId) -> Option<StreamParts> fails { Error } {
+    let r = d.deref(id)?
+    match d.obj(r) {
+        .Stream { dict, data_src, data_start, data_len } => {
+            if !(data_src is .Main) {
+                fail .BadStream { what: 1u8 }
+            }
+            let total = d.data.len()
+            if data_start > total || data_len > total - data_start {
+                fail .BadStream { what: 2u8 }
+            }
+            .Some(StreamParts { dict, start: data_start, len: data_len })
+        },
+        .Null => .None,
+        _ => .None,
+    }
+}
+
+/// Owned copy of a stream's raw (still encoded) bytes.
+pub fn Document.stream_raw(mut d: Document, id: pdf.ObjId) -> Option<Vec<u8>> fails { Error } {
+    let .Some(parts) = d.stream_parts(id)? else {
+        return .None
+    }
+    let start = parts.start
+    let end = start + parts.len
+    let out = Vec.with_capacity(parts.len)
+    out.push_bytes(d.data.view_of()[start..end])
+    .Some(out)
+}
+
+priv fn Document.kind_of_span(d: Document, sp: pdf.ByteSpan) -> heme.filters.FilterKind {
+    let buf = std.bytes.Bytes.new()
+    pdf.push_span(
+        mut buf,
+        d.data.view_of(),
+        d.pdf_doc.arena.pool(),
+        d.pdf_doc.objstm_pool.view_of(),
+        sp,
+    )
+    heme.filters.filter_kind(buf.view_of())
+}
+
+priv fn Document.collect_filter_kinds(mut d: Document, dict: pdf.ObjId) -> Vec<heme.filters.FilterKind> fails { Error } {
+    let out: Vec<heme.filters.FilterKind> = Vec.new()
+    let .Some(fid) = d.dict_get(dict, b"Filter") else {
+        return out
+    }
+    let r = d.deref(fid)?
+    match d.obj(r) {
+        .Null => out,
+        .Name(sp) => {
+            out.push(d.kind_of_span(sp))
+            out
+        },
+        .Array { start, len } => {
+            if len.to_u64() > heme.filters.MAX_CHAIN {
+                fail .LimitExceeded { limit: heme.filters.MAX_CHAIN }
+            }
+            let ids = d.ids_of(start, len)
+            for i in 0u64..ids.len() {
+                let .Some(item) = ids.get_cloned(i) else {
+                    fail .InvalidFilter { what: 1u8 }
+                }
+                let ri = d.deref(item)?
+                match d.obj(ri) {
+                    .Name(sp) => out.push(d.kind_of_span(sp)),
+                    .Null => fail .InvalidFilter { what: 2u8 },
+                    _ => fail .InvalidFilter { what: 3u8 },
+                }
+            }
+            out
+        },
+        _ => fail .InvalidFilter { what: 4u8 },
+    }
+}
+
+priv fn Document.value_is_direct(d: Document, id: pdf.ObjId) -> bool {
+    match d.obj(id) {
+        .Ref { .. } => false,
+        .Array { start, len } => {
+            let items = d.pdf_doc.arena.items()
+            let total = items.len()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s > total || n > total - s {
+                return false
+            }
+            for i in 0u64..n {
+                if !d.value_is_direct(items[s + i]) {
+                    return false
+                }
+            }
+            true
+        },
+        .Dict { start, len } => {
+            let entries = d.pdf_doc.arena.entries()
+            let total = entries.len()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s > total || n > total - s {
+                return false
+            }
+            for i in 0u64..n {
+                if !d.value_is_direct(entries[s + i].val) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn Document.filter_meta_is_direct(d: Document, dict: pdf.ObjId) -> bool {
+    if d.dict_get(dict, b"Filter") is .Some(fid) {
+        if !d.value_is_direct(fid) {
+            return false
+        }
+    }
+    if d.dict_get(dict, b"DecodeParms") is .Some(pid) {
+        if !d.value_is_direct(pid) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Document.parm_int(mut d: Document, parms: pdf.ObjId, key: [u8], def: u64, what: u8) -> u64 fails { Error } {
+    let .Some(vid) = d.dict_get_resolved(parms, key)? else {
+        return def
+    }
+    let v = d.int_value(vid)?
+    match v {
+        .Some(x) => if x < 0i64 {
+            fail .BadDecodeParms { what }
+        } else {
+            x.to_u64()
+        },
+        .None => def,
+    }
+}
+
+priv fn Document.parse_parms(mut d: Document, entry: Option<pdf.ObjId>) -> heme.filters.PredictorParms fails { Error } {
+    match entry {
+        .None => heme.filters.PredictorParms {},
+        .Some(pid) => {
+            if !(d.obj(pid) is .Dict { .. }) {
+                fail .BadDecodeParms { what: 6u8 }
+            }
+            let predictor = d.parm_int(pid, b"Predictor", 1u64, 1u8)?
+            let colors = d.parm_int(pid, b"Colors", 1u64, 2u8)?
+            let bpc = d.parm_int(pid, b"BitsPerComponent", 8u64, 3u8)?
+            let columns = d.parm_int(pid, b"Columns", 1u64, 4u8)?
+            let ec = d.parm_int(pid, b"EarlyChange", 1u64, 5u8)?
+            if ec > 1u64 {
+                fail .BadEarlyChange { value: ec }
+            }
+            heme.filters.PredictorParms {
+                predictor,
+                colors,
+                bits_per_component: bpc,
+                columns,
+                early_change: ec == 1u64,
+            }
+        },
+    }
+}
+
+priv fn Document.parms_entry(mut d: Document, raw_parms: Option<pdf.ObjId>, idx: u64, count: u64) -> Option<pdf.ObjId> fails { Error } {
+    let .Some(pid) = raw_parms else {
+        return .None
+    }
+    let r = d.deref(pid)?
+    match d.obj(r) {
+        .Null => .None,
+        .Dict { .. } => {
+            if count > 1u64 {
+                fail .BadDecodeParms { what: 7u8 }
+            }
+            .Some(r)
+        },
+        .Array { start, len } => {
+            if idx >= len.to_u64() {
+                return .None
+            }
+            let item = {
+                let items = d.pdf_doc.arena.items()
+                let total = items.len()
+                let s = start.to_u64()
+                let n = len.to_u64()
+                if s > total || n > total - s {
+                    fail .BadDecodeParms { what: 8u8 }
+                }
+                items[s + idx]
+            }
+            let ri = d.deref(item)?
+            match d.obj(ri) {
+                .Null => .None,
+                .Dict { .. } => .Some(ri),
+                _ => fail .BadDecodeParms { what: 9u8 },
+            }
+        },
+        _ => fail .BadDecodeParms { what: 10u8 },
+    }
+}
+
+/// Decodes a stream given its dictionary id and raw bytes. Direct Flate/ASCIIHex
+/// chains delegate to `pdf.decode_stream_with_dict` (which applies `/DecodeParms`
+/// predictors); chains with ASCII85/RunLength/LZW (or indirect filter metadata)
+/// run through `heme.filters.decode_chain`.
+pub fn Document.decode_stream_dict(mut d: Document, dict: pdf.ObjId, raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let kinds = d.collect_filter_kinds(dict)?
+    if kinds.len() == 0u64 {
+        if raw.len() > limit {
+            fail .LimitExceeded { limit }
+        }
+        return raw.to_vec()
+    }
+    if kinds.len() > heme.filters.MAX_CHAIN {
+        fail .LimitExceeded { limit: heme.filters.MAX_CHAIN }
+    }
+    let simple = true
+    for i in 0u64..kinds.len() {
+        let .Some(k) = kinds.get_cloned(i) else {
+            fail .InvalidFilter { what: 5u8 }
+        }
+        if !(k is .Flate) && !(k is .AsciiHex) {
+            simple = false
+        }
+    }
+    if simple && d.filter_meta_is_direct(dict) {
+        return pdf.decode_stream_with_dict(
+            d.data.view_of(),
+            d.pdf_doc.arena,
+            d.pdf_doc.objstm_pool.view_of(),
+            dict,
+            raw,
+            limit,
+        ) catch { err => fail .Pdf { err } }
+    }
+    let raw_parms = d.dict_get(dict, b"DecodeParms")
+    let stages: Vec<heme.filters.Stage> = Vec.with_capacity(kinds.len())
+    for i in 0u64..kinds.len() {
+        let .Some(k) = kinds.get_cloned(i) else {
+            fail .InvalidFilter { what: 5u8 }
+        }
+        let entry = d.parms_entry(raw_parms, i, kinds.len())?
+        let parms = d.parse_parms(entry)?
+        stages.push(heme.filters.Stage { kind: k, parms })
+    }
+    heme.filters.decode_chain(stages, raw, limit) catch { err => fail .Filter { err } }
+}
+
+/// Resolves a stream object and returns its decoded bytes.
+pub fn Document.stream_decode(mut d: Document, id: pdf.ObjId, limit: u64) -> Vec<u8> fails { Error } {
+    let .Some(parts) = d.stream_parts(id)? else {
+        fail .NotAStream
+    }
+    let start = parts.start
+    let end = start + parts.len
+    let raw: Vec<u8> = d.data.view_of()[start..end].to_vec()
+    d.decode_stream_dict(parts.dict, raw, limit)?
+}
+
+/// Assembles and decodes a page's `/Contents`: a single stream, or an array of
+/// streams concatenated in order with a newline separator between elements.
+pub fn Document.page_content(mut d: Document, index: u64) -> Vec<u8> fails { Error } {
+    let info = d.page_info(index)?
+    let page_id = pdf.get_obj(d.data.view_of(), mut d.pdf_doc, info.obj_num) catch {
+        err => fail .Pdf { err },
+    }
+    let .Some(contents_id) = d.dict_get(page_id, b"Contents") else {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let r = d.deref(contents_id)?
+    match d.obj(r) {
+        .Null => {
+            let empty: Vec<u8> = []
+            empty
+        },
+        .Stream { .. } => d.stream_decode(r, MAX_CONTENT_BYTES)?,
+        .Array { start, len } => {
+            let ids = d.ids_of(start, len)
+            let out = std.bytes.Bytes.new()
+            let remaining = MAX_CONTENT_BYTES
+            for i in 0u64..ids.len() {
+                let .Some(item) = ids.get_cloned(i) else {
+                    fail .InvalidContents { page: index }
+                }
+                let ri = d.deref(item)?
+                let is_stream = match d.obj(ri) {
+                    .Stream { .. } => true,
+                    _ => false,
+                }
+                if !is_stream {
+                    fail .InvalidContents { page: index }
+                }
+                if i > 0u64 {
+                    if remaining == 0u64 {
+                        fail .LimitExceeded { limit: MAX_CONTENT_BYTES }
+                    }
+                    out.push_byte('\n')
+                    remaining -= 1u64
+                }
+                let decoded = d.stream_decode(ri, remaining)?
+                if decoded.len() > remaining {
+                    fail .LimitExceeded { limit: MAX_CONTENT_BYTES }
+                }
+                out.push_bytes(decoded.view_of())
+                remaining -= decoded.len()
+            }
+            out.into_vec()
+        },
+        _ => fail .InvalidContents { page: index },
+    }
+}
+
+/// Inherited MediaBox for page `index`.
+pub fn Document.page_box(mut d: Document, index: u64) -> Rect fails { Error } {
+    let info = d.page_info(index)?
+    match info.inh_mediabox {
+        .Some(mb) => d.parse_rect(mb, index)?,
+        .None => fail .MissingMediaBox { page: index },
+    }
+}
+
+/// Inherited CropBox for page `index`; defaults to the MediaBox.
+pub fn Document.page_crop_box(mut d: Document, index: u64) -> Rect fails { Error } {
+    let info = d.page_info(index)?
+    match info.inh_cropbox {
+        .Some(cb) => d.parse_rect(cb, index)?,
+        .None => d.page_box(index)?,
+    }
+}
+
+priv fn Document.parse_rect(mut d: Document, id: pdf.ObjId, page: u64) -> Rect fails { Error } {
+    let .Some(items) = d.array_items(id)? else {
+        fail .InvalidBox { page }
+    }
+    if items.len() != 4u64 {
+        fail .InvalidBox { page }
+    }
+    let nums: [f64; 4] = [0.0; 4]
+    for i in 0u64..4u64 {
+        let .Some(item) = items.get_cloned(i) else {
+            fail .InvalidBox { page }
+        }
+        let .Some(v) = d.number_value(item)? else {
+            fail .InvalidBox { page }
+        }
+        if !(v >= -1.0e12 && v <= 1.0e12) {
+            fail .InvalidBox { page }
+        }
+        nums[i] = v
+    }
+    let x0 = std.num.min<f64>(nums[0], nums[2])
+    let x1 = std.num.max<f64>(nums[0], nums[2])
+    let y0 = std.num.min<f64>(nums[1], nums[3])
+    let y1 = std.num.max<f64>(nums[1], nums[3])
+    if !(x0 < x1) || !(y0 < y1) {
+        fail .InvalidBox { page }
+    }
+    Rect { x0, y0, x1, y1 }
+}
+
+priv fn normalize_rotate(raw: i64) -> u16 {
+    let m = raw % 360i64
+    let p = if m < 0i64 { m + 360i64 } else { m }
+    let q = (p + 45i64) / 90i64
+    let snapped = q % 4i64
+    (snapped * 90i64).to_u16()
+}
+
+/// Inherited `/Rotate` normalized to 0, 90, 180, or 270 (default 0).
+pub fn Document.page_rotate(mut d: Document, index: u64) -> u16 fails { Error } {
+    let info = d.page_info(index)?
+    let raw = info.inh_rotate ?? 0i64
+    normalize_rotate(raw)
+}
+
+/// Inherited `/Resources` dictionary (resolved); `.None` when absent or null.
+pub fn Document.page_resources(mut d: Document, index: u64) -> Option<pdf.ObjId> fails { Error } {
+    let info = d.page_info(index)?
+    let .Some(rid) = info.inh_resources else {
+        return .None
+    }
+    let r = d.deref(rid)?
+    match d.obj(r) {
+        .Null => .None,
+        .Dict { .. } => .Some(r),
+        _ => fail .InvalidResources { page: index },
+    }
+}
+
+/// Looks up `category` -> `name` inside a resources dictionary.
+pub fn Document.lookup_in_resources(mut d: Document, resources: pdf.ObjId, category: [u8], name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    let rr = d.deref(resources)?
+    let is_dict = match d.obj(rr) {
+        .Dict { .. } => true,
+        .Null => return .None,
+        _ => false,
+    }
+    if !is_dict {
+        fail .InvalidResource { what: 1u8 }
+    }
+    let .Some(cat_raw) = d.dict_get(rr, category) else {
+        return .None
+    }
+    let cr = d.deref(cat_raw)?
+    let cat_is_dict = match d.obj(cr) {
+        .Dict { .. } => true,
+        .Null => return .None,
+        _ => false,
+    }
+    if !cat_is_dict {
+        fail .InvalidResource { what: 2u8 }
+    }
+    let .Some(val_raw) = d.dict_get(cr, name) else {
+        return .None
+    }
+    let vr = d.deref(val_raw)?
+    if d.obj(vr) is .Null {
+        .None
+    } else {
+        .Some(vr)
+    }
+}
+
+/// Resource lookup by category name (`Font`, `XObject`, `ExtGState`, `ColorSpace`,
+/// `Pattern`, `Shading`) on a page's inherited Resources.
+pub fn Document.resource_lookup(mut d: Document, index: u64, category: [u8], name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    let .Some(res) = d.page_resources(index)? else {
+        return .None
+    }
+    d.lookup_in_resources(res, category, name)?
+}
+
+pub fn Document.resource_font(mut d: Document, index: u64, name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    d.resource_lookup(index, b"Font", name)?
+}
+
+pub fn Document.resource_xobject(mut d: Document, index: u64, name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    d.resource_lookup(index, b"XObject", name)?
+}
+
+pub fn Document.resource_extgstate(mut d: Document, index: u64, name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    d.resource_lookup(index, b"ExtGState", name)?
+}
+
+pub fn Document.resource_colorspace(mut d: Document, index: u64, name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    d.resource_lookup(index, b"ColorSpace", name)?
+}
+
+pub fn Document.resource_pattern(mut d: Document, index: u64, name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    d.resource_lookup(index, b"Pattern", name)?
+}
+
+pub fn Document.resource_shading(mut d: Document, index: u64, name: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    d.resource_lookup(index, b"Shading", name)?
+}

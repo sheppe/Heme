@@ -1,0 +1,601 @@
+namespace heme.doc
+
+priv fn unhex(s: [u8]) -> Vec<u8> fails { heme.filters.Error } {
+    heme.filters.decode_ascii_hex(s, 10_000_000u64)?
+}
+
+priv fn attempt_open(data: [u8]) -> Option<Error> {
+    try {
+        let _ = open(data)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_content(mut d: Document, index: u64) -> Option<Error> {
+    try {
+        let _ = d.page_content(index)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_stream_decode(mut d: Document, obj_num: u32, limit: u64) -> Option<Error> {
+    try {
+        let id = d.object_id(obj_num)?
+        let _ = d.stream_decode(id, limit)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn push_zero_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let div: u64 = 1u64
+    for _ in 1u64..width {
+        div *= 10u64
+    }
+    let rem = v
+    let d = div
+    let zero: u8 = '0'
+    while d > 0u64 {
+        let digit = rem / d
+        out.push_byte(zero + digit.to_u8())
+        rem = rem % d
+        d /= 10u64
+    }
+}
+
+priv fn start_obj(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, num: u64) {
+    offsets[num] = out.len()
+    out.push_u64(num)
+    out.push_str(" 0 obj\n")
+}
+
+priv fn end_obj(mut out: std.bytes.Bytes) {
+    out.push_str("\nendobj\n")
+}
+
+priv fn write_classic_xref(mut out: std.bytes.Bytes, offsets: Vec<u64>, count: u64, root: u64) {
+    let xref_at = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(count + 1u64)
+    out.push_byte('\n')
+    out.push_str("0000000000 65535 f \n")
+    for i in 0u64..count {
+        let off = offsets.get_cloned(i + 1u64) ?? 0u64
+        push_zero_padded(mut out, off, 10u64)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(count + 1u64)
+    out.push_str(" /Root ")
+    out.push_u64(root)
+    out.push_str(" 0 R >>\nstartxref\n")
+    out.push_u64(xref_at)
+    out.push_str("\n%%EOF\n")
+}
+
+/// Classic-xref PDF with a 3-level page tree (root -> node -> leaf), five pages,
+/// inherited media/crop/rotate/resources and a Flate and Flate+predictor content.
+priv fn build_tree_pdf() -> Vec<u8> fails { heme.filters.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.filled(16u64, 0u64)
+
+    start_obj(mut out, mut offsets, 1u64)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 2u64)
+    out.push_str("<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R 3 0 R] /Count 5 /MediaBox [0 0 300 400] /Resources 10 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 3u64)
+    out.push_str("<< /Type /Pages /Parent 2 0 R /Kids [8 0 R] /Count 1 /MediaBox [0 0 220 260] /CropBox [10 20 180 230] /Rotate -90 >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 4u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Rotate 90 /Contents 9 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 5u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Rotate 450 /Contents 11 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 6u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Rotate 180 >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 7u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 8u64)
+    out.push_str("<< /Type /Page /Parent 3 0 R /Contents [12 0 R 13 0 R] >>")
+    end_obj(mut out)
+
+    let z9 = unhex(b"789c730a51d0773354303452084953700de102001e02037d")?
+    start_obj(mut out, mut offsets, 9u64)
+    out.push_str("<< /Length ")
+    out.push_u64(z9.len())
+    out.push_str(" /Filter /FlateDecode >>\nstream\n")
+    out.push_bytes(z9.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    start_obj(mut out, mut offsets, 10u64)
+    out.push_str("<< /Font << /F1 14 0 R /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /Im0 15 0 R >> /ExtGState << /GS0 << /ca 0.5 >> >> /ColorSpace << /CS0 [/Indexed /DeviceRGB 1 <FF000000FFFF>] >> /Pattern << /P0 << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >> >> >> /Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 10 0] >> >> >>")
+    end_obj(mut out)
+
+    let c11 = b"q Q\n"
+    start_obj(mut out, mut offsets, 11u64)
+    out.push_str("<< /Length ")
+    out.push_u64(c11.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(c11)
+    out.push_str("\nendstream\nendobj\n")
+
+    let c12 = b"0 0 m\n"
+    start_obj(mut out, mut offsets, 12u64)
+    out.push_str("<< /Length ")
+    out.push_u64(c12.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(c12)
+    out.push_str("\nendstream\nendobj\n")
+
+    let z13 = unhex(b"789c6332345000a21c85602e000a9201ee")?
+    start_obj(mut out, mut offsets, 13u64)
+    out.push_str("<< /Length ")
+    out.push_u64(z13.len())
+    out.push_str(" /Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 1 /BitsPerComponent 8 /Columns 10 >> >>\nstream\n")
+    out.push_bytes(z13.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    start_obj(mut out, mut offsets, 14u64)
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 15u64)
+    out.push_str("<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n")
+    out.push_byte(0u8)
+    out.push_str("\nendstream\nendobj\n")
+
+    write_classic_xref(mut out, offsets, 15u64, 1u64)
+    out.into_vec()
+}
+
+priv fn xref_entry(mut out: std.bytes.Bytes, kind: u8, f2: u64, f3: u64) {
+    out.push_byte(kind)
+    out.push_u32_be(f2.to_u32())
+    out.push_u16_be(f3.to_u16())
+}
+
+/// XRef stream + object stream PDF: catalog, pages and page live in an /ObjStm,
+/// content lives in a normal stream object.
+priv fn build_xref_stream_pdf() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.5\n")
+
+    let off4 = out.len()
+    let content = b"q Q\n"
+    out.push_str("4 0 obj\n<< /Length ")
+    out.push_u64(content.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(content)
+    out.push_str("\nendstream\nendobj\n")
+
+    let bodies = std.bytes.Bytes.new()
+    let o1 = bodies.len()
+    bodies.push_str("<< /Type /Catalog /Pages 2 0 R >>")
+    let o2 = bodies.len()
+    bodies.push_str("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 120 90] >>")
+    let o3 = bodies.len()
+    bodies.push_str("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>")
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("1 ")
+    hdr.push_u64(o1)
+    hdr.push_str(" 2 ")
+    hdr.push_u64(o2)
+    hdr.push_str(" 3 ")
+    hdr.push_u64(o3)
+    hdr.push_str(" ")
+    let stream_data = std.bytes.Bytes.new()
+    stream_data.push_bytes(hdr.view_of())
+    stream_data.push_bytes(bodies.view_of())
+
+    let off5 = out.len()
+    out.push_str("5 0 obj\n<< /Type /ObjStm /N 3 /First ")
+    out.push_u64(hdr.len())
+    out.push_str(" /Length ")
+    out.push_u64(stream_data.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(stream_data.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    let off6 = out.len()
+    let xr = std.bytes.Bytes.new()
+    xref_entry(mut xr, 0u8, 0u64, 65535u64)
+    xref_entry(mut xr, 2u8, 5u64, 0u64)
+    xref_entry(mut xr, 2u8, 5u64, 1u64)
+    xref_entry(mut xr, 2u8, 5u64, 2u64)
+    xref_entry(mut xr, 1u8, off4, 0u64)
+    xref_entry(mut xr, 1u8, off5, 0u64)
+    xref_entry(mut xr, 1u8, off6, 0u64)
+    out.push_str("6 0 obj\n<< /Type /XRef /Size 7 /Root 1 0 R /W [1 4 2] /Length ")
+    out.push_u64(xr.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(xr.view_of())
+    out.push_str("\nendstream\nendobj\nstartxref\n")
+    out.push_u64(off6)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+/// Classic PDF whose two pages exercise LZW, ASCII85+Flate, and DecodeParms EarlyChange 0.
+priv fn build_filter_pdf() -> Vec<u8> fails { heme.filters.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.filled(8u64, 0u64)
+
+    start_obj(mut out, mut offsets, 1u64)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 2u64)
+    out.push_str("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 50 50] >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 3u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Contents [5 0 R 6 0 R] >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 4u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>")
+    end_obj(mut out)
+
+    let lzw = unhex(b"801509e422293ca44e2795205048342e0b0784c040")?
+    start_obj(mut out, mut offsets, 5u64)
+    out.push_str("<< /Length ")
+    out.push_u64(lzw.len())
+    out.push_str(" /Filter /LZWDecode >>\nstream\n")
+    out.push_bytes(lzw.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    let a85 = b"Garg^;:'MC<%p.,#Y@s6%H.?g*WcFl~>"
+    start_obj(mut out, mut offsets, 6u64)
+    out.push_str("<< /Length ")
+    out.push_u64(a85.len())
+    out.push_str(" /Filter [/ASCII85Decode /FlateDecode] >>\nstream\n")
+    out.push_bytes(a85)
+    out.push_str("\nendstream\nendobj\n")
+
+    let ec0_hex = b"800004a4a37a5172de020a49c734c2f5c40816948ee9c60b9818312b1ed40c5750406a5a3fa9192ee0a0e4bc8354335e4181e9890eac68bd838413322d60d57d0808a6a47ad1b2fe12124dc935c3740428269c92ebc7081858513b26d80e5050c0aa7a4fb11d20e1a164fca3643b424382ea094ecc788587861432ada0f50d100ca8a57b51f21e221a51cb36c3f4444836a496edc0089898714b2edc00515140ea9a5fb90122e2a1e53cc37403464583ea898eec088d8b8815332de0151d1810aaa67bd0323e322255cd37c074846846ac9aefc10918d8915b36e044a3825574df84938e8995f38e20523c27584e78b958f8a1633ae3c5a4029594ef9297908a9673ce5862442b5a4f79999918b16b3ee746a482d5b4ffa09ba0cde01d20e50d3880753c76450e602d561e91b3a80f5747e488ee04d64209293c8175ac864c0f606d72229373e81f5e48e4f8fe08d80249450082761c96530060ad8e269530282f6549e5680e0cd9c289610483768ca65a0160edaa2a96f0683f6c4ae5d81e10db82c97d088476fcb66102612dc52e98b0a84f72cbe6482e14dd1309990c85775cc66803616ddd329a70e85f78cce6b83e18de9349b5108677bcd66f0461adf5369c3415077250c439cf44d157551a471db48523785284a9e74bd317b5364e1f34f53f7e544519fe52d4d80d52552085655b8356058a1259d6985d6e5c21c5d5778857c5fa2660d858ad8a63230645938d598404"
+    let ec0 = unhex(ec0_hex)?
+    start_obj(mut out, mut offsets, 7u64)
+    out.push_str("<< /Length ")
+    out.push_u64(ec0.len())
+    out.push_str(" /Filter /LZWDecode /DecodeParms << /EarlyChange 0 >> >>\nstream\n")
+    out.push_bytes(ec0.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    write_classic_xref(mut out, offsets, 7u64, 1u64)
+    out.into_vec()
+}
+
+/// Classic PDF whose content stream declares a length past EOF.
+priv fn build_bad_length_pdf() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.filled(5u64, 0u64)
+
+    start_obj(mut out, mut offsets, 1u64)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 2u64)
+    out.push_str("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 3u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 4u64)
+    out.push_str("<< /Length 500 >>\nstream\nshort\nendstream\nendobj\n")
+
+    write_classic_xref(mut out, offsets, 4u64, 1u64)
+    out.into_vec()
+}
+
+priv fn attempt_box(mut d: Document, index: u64) -> Option<Error> {
+    try {
+        let _ = d.page_box(index)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_rotate(mut d: Document, index: u64) -> Option<Error> {
+    try {
+        let _ = d.page_rotate(index)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn attempt_array(mut d: Document, id: pdf.ObjId) -> Option<Error> {
+    try {
+        let _ = d.array_items(id)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "doc counts pages and reports entries" {
+    let bytes = build_tree_pdf()?
+    let d = open(bytes)?
+    assert d.page_count() == 5u64
+    let entries = d.pages()
+    assert entries.len() == 5u64
+    if entries.get_cloned(0) is .Some(e0) {
+        assert e0.index == 0u64 && e0.obj_num == 4u32
+    } else {
+        assert false
+    }
+    if entries.get_cloned(4) is .Some(e4) {
+        assert e4.index == 4u64 && e4.obj_num == 8u32
+    } else {
+        assert false
+    }
+    let pi = d.page_info(0)?
+    assert pi.obj_num == 4u32 && pi.gen == 0u16
+    assert !pi.has_mediabox && pi.has_rotate
+    assert attempt_box(mut d, 9u64) is .Some(.PageOutOfRange { .. })
+    assert attempt_rotate(mut d, 9u64) is .Some(.PageOutOfRange { .. })
+}
+
+test "doc resolves inherited media and crop boxes" {
+    let bytes = build_tree_pdf()?
+    let d = open(bytes)?
+    let m0 = d.page_box(0)?
+    assert m0.x0 == 0.0 && m0.y0 == 0.0 && m0.x1 == 300.0 && m0.y1 == 400.0
+    let c0 = d.page_crop_box(0)?
+    assert c0 == m0
+    let m1 = d.page_box(1)?
+    assert m1.x0 == 0.0 && m1.x1 == 100.0 && m1.y1 == 100.0
+    let c1 = d.page_crop_box(1)?
+    assert c1 == m1
+    let m2 = d.page_box(2)?
+    assert m2.x1 == 300.0 && m2.y1 == 400.0
+    let c2 = d.page_crop_box(2)?
+    assert c2 == m2
+    let m4 = d.page_box(4)?
+    assert m4.x0 == 0.0 && m4.y0 == 0.0 && m4.x1 == 220.0 && m4.y1 == 260.0
+    let c4 = d.page_crop_box(4)?
+    assert c4.x0 == 10.0 && c4.y0 == 20.0 && c4.x1 == 180.0 && c4.y1 == 230.0
+}
+
+test "doc normalizes inherited rotate values" {
+    let bytes = build_tree_pdf()?
+    let d = open(bytes)?
+    assert d.page_rotate(0)? == 90u16
+    assert d.page_rotate(1)? == 90u16
+    assert d.page_rotate(2)? == 180u16
+    assert d.page_rotate(3)? == 0u16
+    assert d.page_rotate(4)? == 270u16
+}
+
+test "doc assembles decoded page contents" {
+    let bytes = build_tree_pdf()?
+    let d = open(bytes)?
+    let c0 = d.page_content(0)?
+    assert std.bytes.eq(c0, b"BT /F1 12 Tf ET\n")
+    let c1 = d.page_content(1)?
+    assert std.bytes.eq(c1, b"q Q\n")
+    let c2 = d.page_content(2)?
+    assert c2.len() == 0u64
+    let c3 = d.page_content(3)?
+    assert c3.len() == 0u64
+    let c4 = d.page_content(4)?
+    assert std.bytes.eq(c4, b"0 0 m\n\n10 10 l S\n")
+    assert attempt_content(mut d, 9u64) is .Some(.PageOutOfRange { .. })
+}
+
+test "doc looks up page resources by category" {
+    let bytes = build_tree_pdf()?
+    let d = open(bytes)?
+    let f1 = d.resource_font(0, b"F1")?
+    assert f1 is .Some(_)
+    if f1 is .Some(fid) {
+        let base = d.dict_get_resolved(fid, b"BaseFont")? ?? fid
+        assert d.name_is(base, b"Helvetica")?
+        let sub = d.dict_get_resolved(fid, b"Subtype")? ?? fid
+        assert d.name_is(sub, b"Type1")?
+        let nb = d.name_bytes(sub)?
+        if nb is .Some(bs) {
+            assert std.bytes.eq(bs, b"Type1")
+        } else {
+            assert false
+        }
+    }
+    let f2 = d.resource_font(0, b"F2")?
+    assert f2 is .Some(_)
+    assert d.resource_xobject(0, b"Im0")? is .Some(_)
+    assert d.resource_extgstate(0, b"GS0")? is .Some(_)
+    assert d.resource_colorspace(0, b"CS0")? is .Some(_)
+    assert d.resource_pattern(0, b"P0")? is .Some(_)
+    assert d.resource_shading(0, b"Sh0")? is .Some(_)
+    assert d.resource_font(0, b"Missing")? is .None
+    assert d.resource_lookup(0, b"Nope", b"X")? is .None
+    assert d.resource_font(4, b"F1")? is .Some(_)
+    let res = d.page_resources(0)?
+    assert res is .Some(_)
+    if res is .Some(rid) {
+        assert d.lookup_in_resources(rid, b"Font", b"F1")? is .Some(_)
+        assert d.lookup_in_resources(rid, b"Font", b"Nope")? is .None
+    }
+}
+
+test "doc exposes object helpers for dicts arrays numbers and streams" {
+    let bytes = build_tree_pdf()?
+    let d = open(bytes)?
+    let catalog = d.object_id(1u32)?
+    let type_id = d.dict_get_resolved(catalog, b"Type")? ?? catalog
+    assert d.name_is(type_id, b"Catalog")?
+    let pages_id = d.dict_get_resolved(catalog, b"Pages")? ?? catalog
+    assert d.name_is(d.dict_get_resolved(pages_id, b"Type")? ?? pages_id, b"Pages")?
+    let media = d.dict_get_resolved(pages_id, b"MediaBox")? ?? pages_id
+    let items = d.array_items(media)?
+    if items is .Some(arr) {
+        assert arr.len() == 4u64
+        if arr.get_cloned(2) is .Some(id2) {
+            assert d.number_value(id2)? == .Some(300.0)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let page = d.page_object(0)?
+    let rot = d.dict_get(page, b"Rotate")
+    assert rot is .Some(_)
+    if rot is .Some(rid) {
+        assert d.int_value(rid)? == .Some(90i64)
+    }
+    let missing = d.object_id(999u32)?
+    assert d.obj(missing) is .Null
+    let s12 = d.object_id(12u32)?
+    let raw12 = d.stream_raw(s12)?
+    if raw12 is .Some(rb) {
+        assert std.bytes.eq(rb, b"0 0 m\n")
+    } else {
+        assert false
+    }
+    let parts = d.stream_parts(s12)?
+    if parts is .Some(p) {
+        assert p.len == 6u64
+    } else {
+        assert false
+    }
+    let dec12 = d.stream_decode(s12, 100u64)?
+    assert std.bytes.eq(dec12, b"0 0 m\n")
+    let s13 = d.object_id(13u32)?
+    let dec13 = d.stream_decode(s13, 100u64)?
+    assert std.bytes.eq(dec13, b"10 10 l S\n")
+    let s9 = d.object_id(9u32)?
+    let dec9 = d.stream_decode(s9, 100u64)?
+    assert std.bytes.eq(dec9, b"BT /F1 12 Tf ET\n")
+    let font = d.object_id(14u32)?
+    assert d.stream_parts(font)? is .None
+    assert d.stream_raw(font)? is .None
+    assert attempt_stream_decode(mut d, 14u32, 100u64) is .Some(.NotAStream)
+    assert attempt_stream_decode(mut d, 13u32, 3u64) is .Some(.Pdf { .. })
+    assert attempt_array(mut d, catalog) is .Some(.InvalidArray { .. })
+}
+
+test "doc reads xref stream and object stream pages" {
+    let bytes = build_xref_stream_pdf()
+    let d = open(bytes)?
+    assert d.page_count() == 1u64
+    let mb = d.page_box(0)?
+    assert mb.x0 == 0.0 && mb.y0 == 0.0 && mb.x1 == 120.0 && mb.y1 == 90.0
+    let cb = d.page_crop_box(0)?
+    assert cb == mb
+    assert d.page_rotate(0)? == 0u16
+    let content = d.page_content(0)?
+    assert std.bytes.eq(content, b"q Q\n")
+    assert d.page_resources(0)? is .None
+    assert d.resource_font(0, b"F1")? is .None
+}
+
+test "doc decodes filter chains and decode parms through page content" {
+    let bytes = build_filter_pdf()?
+    let d = open(bytes)?
+    assert d.page_count() == 2u64
+    let c0 = d.page_content(0)?
+    assert std.bytes.eq(c0, b"TOBEORNOTTOBEORTOBEORNOT\nBT /F1 12 Tf ET\n")
+    let c1 = d.page_content(1)?
+    let expected = Vec.with_capacity(600u64)
+    for i in 0u64..600u64 {
+        expected.push(((i * 37u64 + i / 7u64) & 255u64).to_u8())
+    }
+    assert c1.len() == 600u64
+    assert std.bytes.eq(c1, expected)
+}
+
+test "malformed pdf bytes fail without trapping" {
+    assert attempt_open(b"") is .Some(.Pdf { .. })
+    assert attempt_open(b"%PDF-1.4\ngarbage\nstartxref\n25\n%%EOF\n") is .Some(.Pdf { .. })
+    assert attempt_open(b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\nstartxref\n9\n%%EOF\n") is .Some(.Pdf { .. })
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("%PDF-1.4\n")
+    bad.push_str("1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+    let xref_at = bad.len()
+    bad.push_str("xref\n0 2\n0000000000 65535 f \nNOTANUMBER 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n")
+    bad.push_u64(xref_at)
+    bad.push_str("\n%%EOF\n")
+    assert attempt_open(bad.view_of()) is .Some(.Pdf { .. })
+    let full = build_tree_pdf()?
+    let cut30: [u8] = full[0..30u64]
+    assert attempt_open(cut30) is .Some(.Pdf { .. })
+    let half = full.len() / 2u64
+    let cut_half: [u8] = full[0..half]
+    assert attempt_open(cut_half) is .Some(.Pdf { .. })
+}
+
+test "truncated stream fails at content decode" {
+    let bytes = build_bad_length_pdf()
+    let d = open(bytes)?
+    assert d.page_count() == 1u64
+    assert attempt_content(mut d, 0u64) is .Some(.Pdf { .. })
+    assert attempt_stream_decode(mut d, 4u32, 100u64) is .Some(.Pdf { .. })
+}
+
+/// Classic PDF with degenerate/missing boxes, non-stream Contents and bad resource dict.
+priv fn build_bad_attrs_pdf() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.filled(7u64, 0u64)
+
+    start_obj(mut out, mut offsets, 1u64)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 2u64)
+    out.push_str("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 3u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [10 10 10 10] >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 4u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 5u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents /NotAStream >>")
+    end_obj(mut out)
+
+    start_obj(mut out, mut offsets, 6u64)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /Font /BadName >> >>")
+    end_obj(mut out)
+
+    write_classic_xref(mut out, offsets, 6u64, 1u64)
+    out.into_vec()
+}
+
+priv fn attempt_font(mut d: Document, index: u64, name: [u8]) -> Option<Error> {
+    try {
+        let _ = d.resource_font(index, name)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "doc rejects degenerate boxes bad contents and bad resources" {
+    let d = open(build_bad_attrs_pdf())?
+    assert d.page_count() == 4u64
+    assert attempt_box(mut d, 0u64) is .Some(.InvalidBox { .. })
+    assert attempt_box(mut d, 1u64) is .Some(.MissingMediaBox { .. })
+    let cr: Option<Error> = try {
+        let _ = d.page_crop_box(1u64)?
+        .None
+    } catch { e => .Some(e) }
+    assert cr is .Some(.MissingMediaBox { .. })
+    assert attempt_content(mut d, 2u64) is .Some(.InvalidContents { .. })
+    assert attempt_font(mut d, 3u64, b"F1") is .Some(.InvalidResource { .. })
+    assert d.page_resources(1u64)? is .None
+}

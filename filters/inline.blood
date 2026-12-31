@@ -60,7 +60,7 @@ priv fn continuation_ok(content: [u8], from: u64) -> bool {
     if b < 33u8 || b > 126u8 {
         return false
     }
-    if b == ')' || b == '>' || b == ']' || b == '}' {
+    if b == ')' || b == '>' || b == ']' || b == '}' || b == '{' {
         return false
     }
     true
