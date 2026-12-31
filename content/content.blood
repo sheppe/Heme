@@ -1,0 +1,1093 @@
+namespace heme.content
+
+/// Longest numeric token accepted (digits, optional sign and dot).
+pub const MAX_NUMBER_CHARS: u64 = 64
+/// Maximum decoded bytes in a name token.
+pub const MAX_NAME_BYTES: u64 = 1_048_576
+/// Maximum decoded bytes in a literal or hex string token.
+pub const MAX_STRING_BYTES: u64 = 16_777_216
+/// Maximum payload bytes of one inline image token.
+pub const MAX_INLINE_BYTES: u64 = 134_217_728
+/// Maximum key/value pairs in one inline image dictionary.
+pub const MAX_INLINE_PARAMS: u64 = 128
+/// Maximum elements in an inline image array value.
+pub const MAX_INLINE_ARRAY: u64 = 65_536
+/// Maximum nested array/dict depth inside an inline image dictionary.
+pub const MAX_INLINE_DEPTH: u64 = 16
+/// Maximum tokens returned by one tokenizer instance.
+pub const MAX_TOKENS: u64 = 1_000_000
+
+/// Broad dispatch category for a content-stream operator.
+@derive(Copy, Eq, Show)
+pub enum OperatorClass {
+    Path,
+    GraphicsState,
+    Color,
+    Text,
+    Type3,
+    XObject,
+    Shading,
+    MarkedContent,
+    InlineImage,
+    Skip,
+    Unknown,
+}
+
+/// Stable operator identity for every operator the Tier-1 interpreter dispatches
+/// (plus recognised-and-skipped operators). Keep `operator_name` in sync.
+@derive(Copy, Eq, Show)
+pub enum OperatorId {
+    SaveState,
+    RestoreState,
+    Concat,
+    MoveTo,
+    LineTo,
+    CurveTo,
+    CurveToV,
+    CurveToY,
+    Rect,
+    ClosePath,
+    Fill,
+    FillCompat,
+    FillEvenOdd,
+    FillStroke,
+    FillStrokeEvenOdd,
+    CloseFillStroke,
+    CloseFillStrokeEvenOdd,
+    Stroke,
+    CloseStroke,
+    EndPath,
+    Clip,
+    ClipEvenOdd,
+    ExtGState,
+    GrayFill,
+    GrayStroke,
+    RgbFill,
+    RgbStroke,
+    CmykFill,
+    CmykStroke,
+    ColorSpaceFill,
+    ColorSpaceStroke,
+    ColorFill,
+    ColorFillN,
+    ColorStroke,
+    ColorStrokeN,
+    BeginText,
+    EndText,
+    TextFont,
+    TextMatrix,
+    TextMove,
+    TextMoveLeading,
+    TextNextLine,
+    TextLeading,
+    TextCharSpacing,
+    TextWordSpacing,
+    TextHorizontalScale,
+    TextRise,
+    TextRenderMode,
+    TextShow,
+    TextShowArray,
+    TextNextLineShow,
+    TextNextLineShowSpacing,
+    Type3Glyph,
+    Type3GlyphColor,
+    XObject,
+    Shading,
+    MarkedBegin,
+    MarkedBeginProps,
+    MarkedEnd,
+    MarkedPoint,
+    MarkedPointProps,
+    InlineBegin,
+    InlineData,
+    InlineEnd,
+    Dash,
+    RenderingIntent,
+    Flatness,
+    LineWidth,
+    LineCap,
+    LineJoin,
+    MiterLimit,
+    CompatBegin,
+    CompatEnd,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnexpectedByte { at: u64, byte: u8 },
+    UnexpectedDelimiter { at: u64 },
+    BadNumber { at: u64 },
+    NumberOverflow { at: u64 },
+    NumberTooLong { at: u64 },
+    BadNameEscape { at: u64 },
+    UnterminatedString { at: u64 },
+    UnterminatedHexString { at: u64 },
+    UnterminatedComment { at: u64 },
+    BadHexString { at: u64 },
+    TokenTooLarge { at: u64, limit: u64 },
+    TooManyTokens { limit: u64 },
+    BadInlineImage { at: u64 },
+    UnclosedArray { at: u64 },
+    UnclosedDict { at: u64 },
+    InlineNesting { at: u64 },
+    Scan { err: heme.filters.Error },
+}
+
+pub fn format_error(e: Error) -> str {
+    match e {
+        .UnexpectedByte { at, byte } => "unexpected byte $byte at offset $at",
+        .UnexpectedDelimiter { at } => "unexpected delimiter at offset $at",
+        .BadNumber { at } => "malformed number at offset $at",
+        .NumberOverflow { at } => "number out of range at offset $at",
+        .NumberTooLong { at } => "number too long at offset $at",
+        .BadNameEscape { at } => "malformed name # escape at offset $at",
+        .UnterminatedString { at } => "unterminated literal string starting at offset $at",
+        .UnterminatedHexString { at } => "unterminated hex string starting at offset $at",
+        .UnterminatedComment { at } => "comment starting at offset $at has no end-of-line",
+        .BadHexString { at } => "invalid hex digit in hex string at offset $at",
+        .TokenTooLarge { at, limit } => "token at offset $at exceeds limit $limit",
+        .TooManyTokens { limit } => "token count exceeds limit $limit",
+        .BadInlineImage { at } => "malformed inline image dictionary at offset $at",
+        .UnclosedArray { at } => "inline image array starting at offset $at is not closed",
+        .UnclosedDict { at } => "inline image dictionary starting at offset $at is not closed",
+        .InlineNesting { at } => "inline image value nesting too deep at offset $at",
+        .Scan { err } => "inline image scan failed: ${heme.filters.format_error(err)}",
+    }
+}
+
+/// Maps an operator name (raw bytes) to its id, or `.None` for an unknown operator.
+pub fn operator_id(name: [u8]) -> Option<OperatorId> {
+    if std.bytes.eq(name, b"q") {
+        .Some(.SaveState)
+    } else if std.bytes.eq(name, b"Q") {
+        .Some(.RestoreState)
+    } else if std.bytes.eq(name, b"cm") {
+        .Some(.Concat)
+    } else if std.bytes.eq(name, b"m") {
+        .Some(.MoveTo)
+    } else if std.bytes.eq(name, b"l") {
+        .Some(.LineTo)
+    } else if std.bytes.eq(name, b"c") {
+        .Some(.CurveTo)
+    } else if std.bytes.eq(name, b"v") {
+        .Some(.CurveToV)
+    } else if std.bytes.eq(name, b"y") {
+        .Some(.CurveToY)
+    } else if std.bytes.eq(name, b"re") {
+        .Some(.Rect)
+    } else if std.bytes.eq(name, b"h") {
+        .Some(.ClosePath)
+    } else if std.bytes.eq(name, b"f") {
+        .Some(.Fill)
+    } else if std.bytes.eq(name, b"F") {
+        .Some(.FillCompat)
+    } else if std.bytes.eq(name, b"f*") {
+        .Some(.FillEvenOdd)
+    } else if std.bytes.eq(name, b"B") {
+        .Some(.FillStroke)
+    } else if std.bytes.eq(name, b"B*") {
+        .Some(.FillStrokeEvenOdd)
+    } else if std.bytes.eq(name, b"b") {
+        .Some(.CloseFillStroke)
+    } else if std.bytes.eq(name, b"b*") {
+        .Some(.CloseFillStrokeEvenOdd)
+    } else if std.bytes.eq(name, b"S") {
+        .Some(.Stroke)
+    } else if std.bytes.eq(name, b"s") {
+        .Some(.CloseStroke)
+    } else if std.bytes.eq(name, b"n") {
+        .Some(.EndPath)
+    } else if std.bytes.eq(name, b"W") {
+        .Some(.Clip)
+    } else if std.bytes.eq(name, b"W*") {
+        .Some(.ClipEvenOdd)
+    } else if std.bytes.eq(name, b"gs") {
+        .Some(.ExtGState)
+    } else if std.bytes.eq(name, b"g") {
+        .Some(.GrayFill)
+    } else if std.bytes.eq(name, b"G") {
+        .Some(.GrayStroke)
+    } else if std.bytes.eq(name, b"rg") {
+        .Some(.RgbFill)
+    } else if std.bytes.eq(name, b"RG") {
+        .Some(.RgbStroke)
+    } else if std.bytes.eq(name, b"k") {
+        .Some(.CmykFill)
+    } else if std.bytes.eq(name, b"K") {
+        .Some(.CmykStroke)
+    } else if std.bytes.eq(name, b"cs") {
+        .Some(.ColorSpaceFill)
+    } else if std.bytes.eq(name, b"CS") {
+        .Some(.ColorSpaceStroke)
+    } else if std.bytes.eq(name, b"sc") {
+        .Some(.ColorFill)
+    } else if std.bytes.eq(name, b"scn") {
+        .Some(.ColorFillN)
+    } else if std.bytes.eq(name, b"SC") {
+        .Some(.ColorStroke)
+    } else if std.bytes.eq(name, b"SCN") {
+        .Some(.ColorStrokeN)
+    } else if std.bytes.eq(name, b"BT") {
+        .Some(.BeginText)
+    } else if std.bytes.eq(name, b"ET") {
+        .Some(.EndText)
+    } else if std.bytes.eq(name, b"Tf") {
+        .Some(.TextFont)
+    } else if std.bytes.eq(name, b"Tm") {
+        .Some(.TextMatrix)
+    } else if std.bytes.eq(name, b"Td") {
+        .Some(.TextMove)
+    } else if std.bytes.eq(name, b"TD") {
+        .Some(.TextMoveLeading)
+    } else if std.bytes.eq(name, b"T*") {
+        .Some(.TextNextLine)
+    } else if std.bytes.eq(name, b"TL") {
+        .Some(.TextLeading)
+    } else if std.bytes.eq(name, b"Tc") {
+        .Some(.TextCharSpacing)
+    } else if std.bytes.eq(name, b"Tw") {
+        .Some(.TextWordSpacing)
+    } else if std.bytes.eq(name, b"Tz") {
+        .Some(.TextHorizontalScale)
+    } else if std.bytes.eq(name, b"Ts") {
+        .Some(.TextRise)
+    } else if std.bytes.eq(name, b"Tr") {
+        .Some(.TextRenderMode)
+    } else if std.bytes.eq(name, b"Tj") {
+        .Some(.TextShow)
+    } else if std.bytes.eq(name, b"TJ") {
+        .Some(.TextShowArray)
+    } else if std.bytes.eq(name, b"'") {
+        .Some(.TextNextLineShow)
+    } else if std.bytes.eq(name, b"\"") {
+        .Some(.TextNextLineShowSpacing)
+    } else if std.bytes.eq(name, b"d0") {
+        .Some(.Type3Glyph)
+    } else if std.bytes.eq(name, b"d1") {
+        .Some(.Type3GlyphColor)
+    } else if std.bytes.eq(name, b"Do") {
+        .Some(.XObject)
+    } else if std.bytes.eq(name, b"sh") {
+        .Some(.Shading)
+    } else if std.bytes.eq(name, b"BMC") {
+        .Some(.MarkedBegin)
+    } else if std.bytes.eq(name, b"BDC") {
+        .Some(.MarkedBeginProps)
+    } else if std.bytes.eq(name, b"EMC") {
+        .Some(.MarkedEnd)
+    } else if std.bytes.eq(name, b"MP") {
+        .Some(.MarkedPoint)
+    } else if std.bytes.eq(name, b"DP") {
+        .Some(.MarkedPointProps)
+    } else if std.bytes.eq(name, b"BI") {
+        .Some(.InlineBegin)
+    } else if std.bytes.eq(name, b"ID") {
+        .Some(.InlineData)
+    } else if std.bytes.eq(name, b"EI") {
+        .Some(.InlineEnd)
+    } else if std.bytes.eq(name, b"d") {
+        .Some(.Dash)
+    } else if std.bytes.eq(name, b"ri") {
+        .Some(.RenderingIntent)
+    } else if std.bytes.eq(name, b"i") {
+        .Some(.Flatness)
+    } else if std.bytes.eq(name, b"w") {
+        .Some(.LineWidth)
+    } else if std.bytes.eq(name, b"J") {
+        .Some(.LineCap)
+    } else if std.bytes.eq(name, b"j") {
+        .Some(.LineJoin)
+    } else if std.bytes.eq(name, b"M") {
+        .Some(.MiterLimit)
+    } else if std.bytes.eq(name, b"BX") {
+        .Some(.CompatBegin)
+    } else if std.bytes.eq(name, b"EX") {
+        .Some(.CompatEnd)
+    } else {
+        .None
+    }
+}
+
+/// Canonical PDF spelling of an operator id (inverse of `operator_id`).
+pub fn operator_name(id: OperatorId) -> str {
+    match id {
+        .SaveState => "q",
+        .RestoreState => "Q",
+        .Concat => "cm",
+        .MoveTo => "m",
+        .LineTo => "l",
+        .CurveTo => "c",
+        .CurveToV => "v",
+        .CurveToY => "y",
+        .Rect => "re",
+        .ClosePath => "h",
+        .Fill => "f",
+        .FillCompat => "F",
+        .FillEvenOdd => "f*",
+        .FillStroke => "B",
+        .FillStrokeEvenOdd => "B*",
+        .CloseFillStroke => "b",
+        .CloseFillStrokeEvenOdd => "b*",
+        .Stroke => "S",
+        .CloseStroke => "s",
+        .EndPath => "n",
+        .Clip => "W",
+        .ClipEvenOdd => "W*",
+        .ExtGState => "gs",
+        .GrayFill => "g",
+        .GrayStroke => "G",
+        .RgbFill => "rg",
+        .RgbStroke => "RG",
+        .CmykFill => "k",
+        .CmykStroke => "K",
+        .ColorSpaceFill => "cs",
+        .ColorSpaceStroke => "CS",
+        .ColorFill => "sc",
+        .ColorFillN => "scn",
+        .ColorStroke => "SC",
+        .ColorStrokeN => "SCN",
+        .BeginText => "BT",
+        .EndText => "ET",
+        .TextFont => "Tf",
+        .TextMatrix => "Tm",
+        .TextMove => "Td",
+        .TextMoveLeading => "TD",
+        .TextNextLine => "T*",
+        .TextLeading => "TL",
+        .TextCharSpacing => "Tc",
+        .TextWordSpacing => "Tw",
+        .TextHorizontalScale => "Tz",
+        .TextRise => "Ts",
+        .TextRenderMode => "Tr",
+        .TextShow => "Tj",
+        .TextShowArray => "TJ",
+        .TextNextLineShow => "'",
+        .TextNextLineShowSpacing => "\"",
+        .Type3Glyph => "d0",
+        .Type3GlyphColor => "d1",
+        .XObject => "Do",
+        .Shading => "sh",
+        .MarkedBegin => "BMC",
+        .MarkedBeginProps => "BDC",
+        .MarkedEnd => "EMC",
+        .MarkedPoint => "MP",
+        .MarkedPointProps => "DP",
+        .InlineBegin => "BI",
+        .InlineData => "ID",
+        .InlineEnd => "EI",
+        .Dash => "d",
+        .RenderingIntent => "ri",
+        .Flatness => "i",
+        .LineWidth => "w",
+        .LineCap => "J",
+        .LineJoin => "j",
+        .MiterLimit => "M",
+        .CompatBegin => "BX",
+        .CompatEnd => "EX",
+    }
+}
+
+/// Category of an operator id (never `.Unknown`).
+pub fn operator_class(id: OperatorId) -> OperatorClass {
+    match id {
+        .MoveTo | .LineTo | .CurveTo | .CurveToV | .CurveToY | .Rect | .ClosePath | .Fill | .FillCompat
+        | .FillEvenOdd | .FillStroke | .FillStrokeEvenOdd | .CloseFillStroke | .CloseFillStrokeEvenOdd
+        | .Stroke | .CloseStroke | .EndPath | .Clip | .ClipEvenOdd => .Path,
+        .SaveState | .RestoreState | .Concat | .ExtGState => .GraphicsState,
+        .GrayFill | .GrayStroke | .RgbFill | .RgbStroke | .CmykFill | .CmykStroke | .ColorSpaceFill
+        | .ColorSpaceStroke | .ColorFill | .ColorFillN | .ColorStroke | .ColorStrokeN => .Color,
+        .BeginText | .EndText | .TextFont | .TextMatrix | .TextMove | .TextMoveLeading | .TextNextLine
+        | .TextLeading | .TextCharSpacing | .TextWordSpacing | .TextHorizontalScale | .TextRise
+        | .TextRenderMode | .TextShow | .TextShowArray | .TextNextLineShow
+        | .TextNextLineShowSpacing => .Text,
+        .Type3Glyph | .Type3GlyphColor => .Type3,
+        .XObject => .XObject,
+        .Shading => .Shading,
+        .MarkedBegin | .MarkedBeginProps | .MarkedEnd | .MarkedPoint | .MarkedPointProps => .MarkedContent,
+        .InlineBegin | .InlineData | .InlineEnd => .InlineImage,
+        .Dash | .RenderingIntent | .Flatness | .LineWidth | .LineCap | .LineJoin | .MiterLimit
+        | .CompatBegin | .CompatEnd => .Skip,
+    }
+}
+
+/// Classification of a raw operator name.
+pub fn classify_operator(name: [u8]) -> OperatorClass {
+    match operator_id(name) {
+        .Some(id) => operator_class(id),
+        .None => .Unknown,
+    }
+}
+
+/// Operator token: known ids carry no allocation; unknown names are preserved.
+pub enum OperatorToken {
+    Known(OperatorId),
+    Unknown(Vec<u8>),
+}
+
+/// A value inside an inline image dictionary.
+pub enum InlineValue {
+    Int(i64),
+    Real(f64),
+    Bool(bool),
+    Null,
+    Name(Vec<u8>),
+    String(Vec<u8>),
+    Array(Vec<InlineValue>),
+    Dict(Vec<InlineParam>),
+}
+
+/// One key/value pair of an inline image dictionary (key is decoded, no slash).
+pub struct InlineParam {
+    pub key: Vec<u8>,
+    pub value: InlineValue,
+}
+
+/// Parsed inline image: dictionary params plus owned payload bytes and offsets.
+pub struct InlineImage {
+    pub params: Vec<InlineParam>,
+    pub payload: Vec<u8>,
+    /// Offset of the first payload byte in the content stream.
+    pub payload_start: u64,
+    /// Offset one past the last payload byte.
+    pub payload_end: u64,
+    /// True when `/L` or `/Length` supplied the payload length (known-length scan).
+    pub has_length: bool,
+}
+
+/// Token payload kinds. `start`/`end` live on `Token`, not here.
+pub enum TokenKind {
+    Int(i64),
+    Real(f64),
+    Name(Vec<u8>),
+    LiteralString(Vec<u8>),
+    HexString(Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    Bool(bool),
+    Null,
+    Operator(OperatorToken),
+    InlineImage(InlineImage),
+}
+
+/// One content-stream token with its raw byte span `[start, end)`.
+/// `unknown` is true only for unknown-operator tokens.
+pub struct Token {
+    pub start: u64,
+    pub end: u64,
+    pub unknown: bool,
+    pub kind: TokenKind,
+}
+
+/// Incremental tokenizer state over a content-stream byte slice.
+@derive(Copy)
+pub struct Tokenizer {
+    priv pos: u64,
+    priv emitted: u64,
+}
+
+pub fn Tokenizer.new() -> Tokenizer {
+    Tokenizer { pos: 0u64, emitted: 0u64 }
+}
+
+/// Current byte position in the content stream (start of the last unconsumed token).
+pub fn Tokenizer.position(t: Tokenizer) -> u64 {
+    t.pos
+}
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+@inline(always)
+priv fn is_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+@inline(always)
+priv fn is_regular(b: u8) -> bool {
+    b > 32u8 && b < 127u8 && !is_delim(b)
+}
+
+@inline(always)
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10u8
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10u8
+    }
+    255u8
+}
+
+priv fn span_is(data: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end < start || end > data.len() {
+        return false
+    }
+    let n = lit.len()
+    if end - start != n {
+        return false
+    }
+    for i in 0u64..n {
+        if data[start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Skips PDF whitespace and `%` comments. A comment must reach a CR/LF before
+/// end of input (a trailing comment with no end-of-line fails).
+priv fn skip_ws_comments(data: [u8], pos0: u64) -> u64 fails { Error } {
+    let n = data.len()
+    let p = pos0
+    let again = true
+    while again {
+        while p < n && is_ws(data[p]) {
+            p += 1u64
+        }
+        if p < n && data[p] == '%' {
+            let begin = p
+            let q = p + 1u64
+            let ended = false
+            while q < n {
+                let c = data[q]
+                if c == '\n' || c == '\r' {
+                    ended = true
+                    break
+                }
+                q += 1u64
+            }
+            if !ended {
+                fail .UnterminatedComment { at: begin }
+            }
+            p = q
+        } else {
+            again = false
+        }
+    }
+    p
+}
+
+priv fn read_number(data: [u8], start: u64) -> (Token, u64) fails { Error } {
+    let n = data.len()
+    let q = start
+    while q < n && is_regular(data[q]) {
+        q += 1u64
+    }
+    let len = q - start
+    if len == 0u64 {
+        fail .BadNumber { at: start }
+    }
+    if len > MAX_NUMBER_CHARS {
+        fail .NumberTooLong { at: start }
+    }
+    let i = start
+    let neg = false
+    let digits_start = start
+    if data[i] == '+' || data[i] == '-' {
+        neg = data[i] == '-'
+        i += 1u64
+        digits_start = i
+    }
+    let digits_before = 0u64
+    while i < q && data[i] >= '0' && data[i] <= '9' {
+        i += 1u64
+        digits_before += 1u64
+    }
+    let has_dot = false
+    let digits_after = 0u64
+    if i < q && data[i] == '.' {
+        has_dot = true
+        i += 1u64
+        while i < q && data[i] >= '0' && data[i] <= '9' {
+            i += 1u64
+            digits_after += 1u64
+        }
+    }
+    if i != q || digits_before + digits_after == 0u64 {
+        fail .BadNumber { at: start }
+    }
+    if !has_dot {
+        let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+        let acc: u64 = 0u64
+        let j = digits_start
+        while j < q {
+            let d = (data[j] - '0').to_u64()
+            if acc > (limit - d) / 10u64 {
+                fail .NumberOverflow { at: start }
+            }
+            acc = acc * 10u64 + d
+            j += 1u64
+        }
+        let value: i64 = if neg {
+            if acc == 9223372036854775808u64 { std.i64.MIN } else { -(acc.to_i64()) }
+        } else {
+            acc.to_i64()
+        }
+        (Token { start: start, end: q, unknown: false, kind: .Int(value) }, q)
+    } else {
+        let v = std.num.parse_f64_bytes(data[start..q]) catch { _ => fail .BadNumber { at: start } }
+        if !(v >= -1.0e300 && v <= 1.0e300) {
+            fail .BadNumber { at: start }
+        }
+        (Token { start: start, end: q, unknown: false, kind: .Real(v) }, q)
+    }
+}
+
+priv fn read_literal_string(data: [u8], open: u64) -> (Vec<u8>, u64) fails { Error } {
+    let n = data.len()
+    let out = std.bytes.Bytes.new()
+    let i = open + 1u64
+    let depth = 1u64
+    let done = false
+    let close_at: u64 = open
+    while i < n && !done {
+        let b = data[i]
+        if b == '\\' {
+            if i + 1u64 >= n {
+                fail .UnterminatedString { at: open }
+            }
+            let e = data[i + 1u64]
+            if e == 'n' {
+                out.push_byte(10u8)
+                i += 2u64
+            } else if e == 'r' {
+                out.push_byte(13u8)
+                i += 2u64
+            } else if e == 't' {
+                out.push_byte(9u8)
+                i += 2u64
+            } else if e == 'b' {
+                out.push_byte(8u8)
+                i += 2u64
+            } else if e == 'f' {
+                out.push_byte(12u8)
+                i += 2u64
+            } else if e == '(' {
+                out.push_byte('(')
+                i += 2u64
+            } else if e == ')' {
+                out.push_byte(')')
+                i += 2u64
+            } else if e == '\\' {
+                out.push_byte('\\')
+                i += 2u64
+            } else if e == '\r' {
+                i += 2u64
+                if i < n && data[i] == '\n' {
+                    i += 1u64
+                }
+            } else if e == '\n' {
+                i += 2u64
+            } else if e >= '0' && e <= '7' {
+                let val: u64 = (e - '0').to_u64()
+                let used: u64 = 1u64
+                if i + 2u64 < n && data[i + 2u64] >= '0' && data[i + 2u64] <= '7' {
+                    val = val * 8u64 + (data[i + 2u64] - '0').to_u64()
+                    used = 2u64
+                    if i + 3u64 < n && data[i + 3u64] >= '0' && data[i + 3u64] <= '7' {
+                        val = val * 8u64 + (data[i + 3u64] - '0').to_u64()
+                        used = 3u64
+                    }
+                }
+                out.push_byte((val & 255u64).to_u8())
+                i += 1u64 + used
+            } else {
+                out.push_byte(e)
+                i += 2u64
+            }
+        } else if b == '(' {
+            depth += 1u64
+            out.push_byte('(')
+            i += 1u64
+        } else if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 {
+                close_at = i + 1u64
+                done = true
+            } else {
+                out.push_byte(')')
+                i += 1u64
+            }
+        } else if b == '\r' {
+            out.push_byte(10u8)
+            i += 1u64
+            if i < n && data[i] == '\n' {
+                i += 1u64
+            }
+        } else if b == '\n' {
+            out.push_byte(10u8)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+        if out.len() > MAX_STRING_BYTES {
+            fail .TokenTooLarge { at: open, limit: MAX_STRING_BYTES }
+        }
+    }
+    if !done {
+        fail .UnterminatedString { at: open }
+    }
+    (out.into_vec(), close_at)
+}
+
+priv fn read_hex_string(data: [u8], open: u64) -> (Vec<u8>, u64) fails { Error } {
+    let n = data.len()
+    let out = std.bytes.Bytes.new()
+    let i = open + 1u64
+    let have_hi = false
+    let hi: u8 = 0u8
+    let done = false
+    let close_at: u64 = open
+    while i < n && !done {
+        let b = data[i]
+        if b == '>' {
+            if have_hi {
+                if out.len() >= MAX_STRING_BYTES {
+                    fail .TokenTooLarge { at: open, limit: MAX_STRING_BYTES }
+                }
+                out.push_byte(hi << 4u8)
+            }
+            close_at = i + 1u64
+            done = true
+        } else if is_ws(b) {
+            i += 1u64
+        } else {
+            let d = hex_nibble(b)
+            if d == 255u8 {
+                fail .BadHexString { at: i }
+            }
+            if !have_hi {
+                hi = d
+                have_hi = true
+            } else {
+                if out.len() >= MAX_STRING_BYTES {
+                    fail .TokenTooLarge { at: open, limit: MAX_STRING_BYTES }
+                }
+                out.push_byte((hi << 4u8) | d)
+                have_hi = false
+            }
+            i += 1u64
+        }
+    }
+    if !done {
+        fail .UnterminatedHexString { at: open }
+    }
+    (out.into_vec(), close_at)
+}
+
+priv fn read_name(data: [u8], slash: u64) -> (Vec<u8>, u64) fails { Error } {
+    let n = data.len()
+    let out = std.bytes.Bytes.new()
+    let i = slash + 1u64
+    let done = false
+    while i < n && !done {
+        let b = data[i]
+        if is_ws(b) || is_delim(b) {
+            done = true
+        } else if b == '#' {
+            if i + 2u64 >= n {
+                fail .BadNameEscape { at: i }
+            }
+            let h = hex_nibble(data[i + 1u64])
+            let l = hex_nibble(data[i + 2u64])
+            if h == 255u8 || l == 255u8 {
+                fail .BadNameEscape { at: i }
+            }
+            if out.len() >= MAX_NAME_BYTES {
+                fail .TokenTooLarge { at: slash, limit: MAX_NAME_BYTES }
+            }
+            out.push_byte((h << 4u8) | l)
+            i += 3u64
+        } else if is_regular(b) {
+            if out.len() >= MAX_NAME_BYTES {
+                fail .TokenTooLarge { at: slash, limit: MAX_NAME_BYTES }
+            }
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            fail .UnexpectedByte { at: i, byte: b }
+        }
+    }
+    (out.into_vec(), i)
+}
+
+priv fn read_token_at(data: [u8], pos0: u64) -> Option<(Token, u64)> fails { Error } {
+    let p = skip_ws_comments(data, pos0)?
+    let n = data.len()
+    if p >= n {
+        return .None
+    }
+    let b = data[p]
+    if b == '(' {
+        let (v, next) = read_literal_string(data, p)?
+        return .Some((Token { start: p, end: next, unknown: false, kind: .LiteralString(v) }, next))
+    }
+    if b == '<' {
+        if p + 1u64 < n && data[p + 1u64] == '<' {
+            return .Some((Token { start: p, end: p + 2u64, unknown: false, kind: .DictStart }, p + 2u64))
+        }
+        let (v, next) = read_hex_string(data, p)?
+        return .Some((Token { start: p, end: next, unknown: false, kind: .HexString(v) }, next))
+    }
+    if b == '>' {
+        if p + 1u64 < n && data[p + 1u64] == '>' {
+            return .Some((Token { start: p, end: p + 2u64, unknown: false, kind: .DictEnd }, p + 2u64))
+        }
+        fail .UnexpectedDelimiter { at: p }
+    }
+    if b == '[' {
+        return .Some((Token { start: p, end: p + 1u64, unknown: false, kind: .ArrayStart }, p + 1u64))
+    }
+    if b == ']' {
+        return .Some((Token { start: p, end: p + 1u64, unknown: false, kind: .ArrayEnd }, p + 1u64))
+    }
+    if b == '/' {
+        let (v, next) = read_name(data, p)?
+        return .Some((Token { start: p, end: next, unknown: false, kind: .Name(v) }, next))
+    }
+    if b == ')' || b == '{' || b == '}' {
+        fail .UnexpectedDelimiter { at: p }
+    }
+    if b == '+' || b == '-' || b == '.' || (b >= '0' && b <= '9') {
+        let (tok, next) = read_number(data, p)?
+        return .Some((tok, next))
+    }
+    if !is_regular(b) {
+        fail .UnexpectedByte { at: p, byte: b }
+    }
+    let q = p
+    while q < n && is_regular(data[q]) {
+        q += 1u64
+    }
+    let name = data[p..q]
+    if std.bytes.eq(name, b"true") {
+        return .Some((Token { start: p, end: q, unknown: false, kind: .Bool(true) }, q))
+    }
+    if std.bytes.eq(name, b"false") {
+        return .Some((Token { start: p, end: q, unknown: false, kind: .Bool(false) }, q))
+    }
+    if std.bytes.eq(name, b"null") {
+        return .Some((Token { start: p, end: q, unknown: false, kind: .Null }, q))
+    }
+    match operator_id(name) {
+        .Some(id) => .Some((Token { start: p, end: q, unknown: false, kind: .Operator(OperatorToken.Known(id)) }, q)),
+        .None => .Some((Token { start: p, end: q, unknown: true, kind: .Operator(OperatorToken.Unknown(name.to_vec())) }, q)),
+    }
+}
+
+priv fn parse_inline_value_from_token(
+    data: [u8],
+    move tok: Token,
+    next: u64,
+    depth: u64,
+) -> (InlineValue, u64) fails { Error } {
+    let start = tok.start
+    if depth > MAX_INLINE_DEPTH {
+        fail .InlineNesting { at: start }
+    }
+    match move tok.kind {
+        .Int(v) => (InlineValue.Int(v), next),
+        .Real(v) => (InlineValue.Real(v), next),
+        .Bool(v) => (InlineValue.Bool(v), next),
+        .Null => (InlineValue.Null, next),
+        .Name(v) => (InlineValue.Name(v), next),
+        .LiteralString(v) => (InlineValue.String(v), next),
+        .HexString(v) => (InlineValue.String(v), next),
+        .ArrayStart => {
+            let items: Vec<InlineValue> = Vec.new()
+            let pos = next
+            let done = false
+            while !done {
+                if items.len() >= MAX_INLINE_ARRAY {
+                    fail .TokenTooLarge { at: start, limit: MAX_INLINE_ARRAY }
+                }
+                let item_opt = read_token_at(data, pos)?
+                let .Some((item_tok, item_next)) = item_opt else {
+                    fail .UnclosedArray { at: start }
+                }
+                if span_is(data, item_tok.start, item_tok.end, b"]") {
+                    done = true
+                    pos = item_next
+                } else {
+                    let (v, vn) = parse_inline_value_from_token(data, move item_tok, item_next, depth + 1u64)?
+                    items.push(v)
+                    pos = vn
+                }
+            }
+            (InlineValue.Array(move items), pos)
+        },
+        .DictStart => {
+            let entries: Vec<InlineParam> = Vec.new()
+            let pos = next
+            let done = false
+            while !done {
+                if entries.len() >= MAX_INLINE_ARRAY {
+                    fail .TokenTooLarge { at: start, limit: MAX_INLINE_ARRAY }
+                }
+                let key_opt = read_token_at(data, pos)?
+                let .Some((key_tok, key_next)) = key_opt else {
+                    fail .UnclosedDict { at: start }
+                }
+                if span_is(data, key_tok.start, key_tok.end, b">>") {
+                    done = true
+                    pos = key_next
+                } else {
+                    let kstart = key_tok.start
+                    let key = match move key_tok.kind {
+                        .Name(kv) => kv,
+                        _ => fail .BadInlineImage { at: kstart },
+                    }
+                    let val_opt = read_token_at(data, key_next)?
+                    let .Some((val_tok, val_next)) = val_opt else {
+                        fail .BadInlineImage { at: kstart }
+                    }
+                    if span_is(data, val_tok.start, val_tok.end, b"ID") {
+                        fail .BadInlineImage { at: val_tok.start }
+                    }
+                    let (value, vn) = parse_inline_value_from_token(data, move val_tok, val_next, depth + 1u64)?
+                    entries.push(InlineParam { key: key, value: value })
+                    pos = vn
+                }
+            }
+            (InlineValue.Dict(move entries), pos)
+        },
+        _ => fail .BadInlineImage { at: start },
+    }
+}
+
+priv fn read_inline_image(data: [u8], bi_start: u64, after_bi: u64) -> (Token, u64) fails { Error } {
+    let params: Vec<InlineParam> = Vec.new()
+    let pos = after_bi
+    let found = false
+    let after_id: u64 = 0u64
+    let length_opt: Option<u64> = .None
+    while !found {
+        if params.len() >= MAX_INLINE_PARAMS {
+            fail .TokenTooLarge { at: bi_start, limit: MAX_INLINE_PARAMS }
+        }
+        let tok_opt = read_token_at(data, pos)?
+        let .Some((tok, next)) = tok_opt else {
+            fail .BadInlineImage { at: bi_start }
+        }
+        if span_is(data, tok.start, tok.end, b"ID") {
+            after_id = tok.end
+            pos = next
+            found = true
+        } else {
+            let kstart = tok.start
+            let key = match move tok.kind {
+                .Name(kv) => kv,
+                _ => fail .BadInlineImage { at: kstart },
+            }
+            let val_opt = read_token_at(data, next)?
+            let .Some((val_tok, val_next)) = val_opt else {
+                fail .BadInlineImage { at: kstart }
+            }
+            if span_is(data, val_tok.start, val_tok.end, b"ID") {
+                fail .BadInlineImage { at: val_tok.start }
+            }
+            let (value, vn) = parse_inline_value_from_token(data, move val_tok, val_next, 0u64)?
+            let is_len = std.bytes.eq(key, b"L") || std.bytes.eq(key, b"Length")
+            if is_len {
+                if value is .Int(v) {
+                    if v < 0i64 {
+                        fail .BadInlineImage { at: kstart }
+                    }
+                    length_opt = .Some(v.to_u64())
+                } else {
+                    fail .BadInlineImage { at: kstart }
+                }
+            }
+            params.push(InlineParam { key: key, value: value })
+            pos = vn
+        }
+    }
+    let range = match length_opt {
+        .Some(len) => heme.filters.scan_inline_image_known_length(data, after_id, len) catch {
+            err => fail .Scan { err },
+        },
+        .None => heme.filters.scan_inline_image(data, after_id) catch {
+            err => fail .Scan { err },
+        },
+    }
+    if range.payload_start > range.payload_end || range.payload_end > data.len() || range.next_pos > data.len() || range.next_pos < range.payload_end {
+        fail .BadInlineImage { at: after_id }
+    }
+    let plen = range.payload_end - range.payload_start
+    if plen > MAX_INLINE_BYTES {
+        fail .TokenTooLarge { at: range.payload_start, limit: MAX_INLINE_BYTES }
+    }
+    let payload: Vec<u8> = data[range.payload_start..range.payload_end].to_vec()
+    let has_len = length_opt is .Some(_)
+    let tok = Token {
+        start: bi_start,
+        end: range.next_pos,
+        unknown: false,
+        kind: .InlineImage(InlineImage {
+            params: params,
+            payload: payload,
+            payload_start: range.payload_start,
+            payload_end: range.payload_end,
+            has_length: has_len,
+        }),
+    }
+    (tok, range.next_pos)
+}
+
+/// Reads the next token, returning `.None` at end of input. Malformed input fails;
+/// unknown operators are returned as recorded operator tokens.
+pub fn Tokenizer.next_token(mut t: Tokenizer, data: [u8]) -> Option<Token> fails { Error } {
+    let raw = read_token_at(data, t.pos)?
+    let .Some((token, next)) = raw else {
+        t.pos = data.len()
+        return .None
+    }
+    if t.emitted >= MAX_TOKENS {
+        fail .TooManyTokens { limit: MAX_TOKENS }
+    }
+    t.emitted += 1u64
+    let is_bi = token.end == token.start + 2u64 && data[token.start] == 'B' && data[token.start + 1u64] == 'I'
+    if is_bi {
+        let (inline_tok, after) = read_inline_image(data, token.start, next)?
+        t.pos = after
+        .Some(inline_tok)
+    } else {
+        t.pos = next
+        .Some(token)
+    }
+}
+
+/// Tokenizes a complete content-stream byte slice into owned tokens.
+pub fn tokenize(data: [u8]) -> Vec<Token> fails { Error } {
+    let out: Vec<Token> = Vec.new()
+    let tk = Tokenizer.new()
+    let more = true
+    while more {
+        match tk.next_token(data)? {
+            .Some(tok) => out.push(tok),
+            .None => more = false,
+        }
+    }
+    out
+}
+
+/// Number of unknown-operator tokens in `tokens`.
+pub fn count_unknown_operators(tokens: [Token]) -> u64 {
+    let n = tokens.len()
+    let count = 0u64
+    for i in 0u64..n {
+        if tokens[i].unknown {
+            count += 1u64
+        }
+    }
+    count
+}
+
