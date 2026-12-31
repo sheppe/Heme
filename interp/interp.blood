@@ -1,0 +1,1560 @@
+namespace heme.interp
+
+/// Maximum nested Form XObject executions (deeper Do is recorded-skipped).
+pub const MAX_FORM_DEPTH: u64 = 12
+/// Maximum nested q/Q graphics states (deeper q is suppressed + malformed-counted).
+pub const MAX_STATE_DEPTH: u64 = 1024
+/// Maximum operands buffered before an operator (overflow clears + malformed-counted).
+pub const MAX_OPERANDS: u64 = 256
+/// Maximum nested array/dict operand containers (deeper nesting is dropped/malformed).
+pub const MAX_OPERAND_DEPTH: u64 = 32
+/// Maximum decoded bytes for one Form XObject content stream.
+pub const MAX_FORM_STREAM: u64 = 134_217_728
+
+@derive(Eq, Show)
+pub enum Error {
+    Doc { err: heme.doc.Error },
+    Content { err: heme.content.Error },
+    LimitExceeded { what: u8 },
+}
+
+pub fn format_error(e: Error) -> str {
+    match e {
+        .Doc { err } => "document error: ${heme.doc.format_error(err)}",
+        .Content { err } => "content error: ${heme.content.format_error(err)}",
+        .LimitExceeded { what } => "interpreter limit exceeded (code $what)",
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum ColourSpaceKind {
+    Gray,
+    Rgb,
+    Cmyk,
+    Unsupported,
+}
+
+@derive(Copy, Eq, Show)
+enum ColourState {
+    Gray(f64),
+    Rgb(f64, f64, f64),
+    Cmyk(f64, f64, f64, f64),
+    Unsupported,
+}
+
+@derive(Eq, Show)
+struct GState {
+    ctm: heme.dl.Matrix,
+    fill_colour: ColourState,
+    stroke_colour: ColourState,
+    fill_space: ColourSpaceKind,
+    stroke_space: ColourSpaceKind,
+    fill_alpha: f64,
+    stroke_alpha: f64,
+    stroke_style: heme.dl.StrokeStyle,
+}
+
+priv fn clone_gstate(g: GState) -> GState {
+    GState {
+        ctm: g.ctm,
+        fill_colour: g.fill_colour,
+        stroke_colour: g.stroke_colour,
+        fill_space: g.fill_space,
+        stroke_space: g.stroke_space,
+        fill_alpha: g.fill_alpha,
+        stroke_alpha: g.stroke_alpha,
+        stroke_style: g.stroke_style,
+    }
+}
+
+priv fn default_gstate() -> GState {
+    GState {
+        ctm: heme.dl.Matrix.identity(),
+        fill_colour: .Gray(0.0),
+        stroke_colour: .Gray(0.0),
+        fill_space: .Gray,
+        stroke_space: .Gray,
+        fill_alpha: 1.0,
+        stroke_alpha: 1.0,
+        stroke_style: heme.dl.StrokeStyle.default(),
+    }
+}
+
+priv enum Value {
+    Num(f64),
+    Name(Vec<u8>),
+    Str,
+    Bool(bool),
+    Null,
+    Array,
+    Dict,
+}
+
+struct Interp {
+    dl: heme.dl.DisplayList,
+    state: GState,
+    states: Vec<GState>,
+    operands: Vec<Value>,
+    containers: Vec<u8>,
+    container_overflow: u64,
+    operand_overflow: bool,
+    suppressed_saves: u64,
+    resources: Option<pdf.ObjId>,
+    path_open: bool,
+    path_ctm: heme.dl.Matrix,
+    path_from_user: heme.dl.Matrix,
+    path_broken: bool,
+    has_current: bool,
+    cur_x: f64,
+    cur_y: f64,
+    sub_x: f64,
+    sub_y: f64,
+    pending_clip: Option<heme.dl.FillRule>,
+}
+
+priv fn new_interp(media: heme.dl.Rect, crop: heme.dl.Rect, rotate: u16, resources: Option<pdf.ObjId>) -> Interp {
+    Interp {
+        dl: heme.dl.DisplayList.new(media, crop, rotate),
+        state: default_gstate(),
+        states: Vec.new(),
+        operands: Vec.new(),
+        containers: Vec.new(),
+        container_overflow: 0u64,
+        operand_overflow: false,
+        suppressed_saves: 0u64,
+        resources: resources,
+        path_open: false,
+        path_ctm: heme.dl.Matrix.identity(),
+        path_from_user: heme.dl.Matrix.identity(),
+        path_broken: false,
+        has_current: false,
+        cur_x: 0.0,
+        cur_y: 0.0,
+        sub_x: 0.0,
+        sub_y: 0.0,
+        pending_clip: .None,
+    }
+}
+
+@inline(always)
+priv fn clamp01(v: f64) -> f64 {
+    if std.f64.is_nan(v) {
+        return 0.0
+    }
+    std.num.max<f64>(0.0, std.num.min<f64>(1.0, v))
+}
+
+/// Converts interpreter colour state to RGB (0..1). DeviceCMYK uses the frozen
+/// P1-R23 naive subtractive formula: R=(1-C)(1-K), G=(1-M)(1-K), B=(1-Y)(1-K).
+priv fn colour_to_rgb(colour: ColourState) -> Option<heme.dl.Color> {
+    match colour {
+        .Gray(v) => {
+            let g = clamp01(v)
+            .Some(heme.dl.Color { r: g, g: g, b: g })
+        },
+        .Rgb(r, g, b) => .Some(heme.dl.Color { r: clamp01(r), g: clamp01(g), b: clamp01(b) }),
+        .Cmyk(c, m, y, k) => {
+            let cc = clamp01(c)
+            let mm = clamp01(m)
+            let yy = clamp01(y)
+            let kk = clamp01(k)
+            let inv_k = 1.0 - kk
+            .Some(heme.dl.Color {
+                r: (1.0 - cc) * inv_k,
+                g: (1.0 - mm) * inv_k,
+                b: (1.0 - yy) * inv_k,
+            })
+        },
+        .Unsupported => .None,
+    }
+}
+
+priv fn default_colour(kind: ColourSpaceKind) -> ColourState {
+    match kind {
+        .Gray => .Gray(0.0),
+        .Rgb => .Rgb(0.0, 0.0, 0.0),
+        .Cmyk => .Cmyk(0.0, 0.0, 0.0, 0.0),
+        .Unsupported => .Unsupported,
+    }
+}
+
+priv fn emit(mut dl: heme.dl.DisplayList, op: heme.dl.Op) fails { Error } {
+    if dl.ops.len() >= heme.dl.MAX_DL_OPS {
+        fail .LimitExceeded { what: 1u8 }
+    }
+    dl.ops.push(op)
+}
+
+// --------------------------------------------------------------------------- //
+// Document access wrappers (map doc errors into interp.Error.Doc)
+// --------------------------------------------------------------------------- //
+
+priv fn doc_deref(mut doc: heme.doc.Document, id: pdf.ObjId) -> pdf.ObjId fails { Error } {
+    doc.deref(id) catch { err => fail .Doc { err: err } }
+}
+
+priv fn doc_dict_get_resolved(mut doc: heme.doc.Document, dict: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> fails { Error } {
+    doc.dict_get_resolved(dict, key) catch { err => fail .Doc { err: err } }
+}
+
+priv fn doc_name_is(mut doc: heme.doc.Document, id: pdf.ObjId, lit: [u8]) -> bool fails { Error } {
+    doc.name_is(id, lit) catch { err => fail .Doc { err: err } }
+}
+
+priv fn doc_array_items(mut doc: heme.doc.Document, id: pdf.ObjId) -> Option<Vec<pdf.ObjId>> fails { Error } {
+    doc.array_items(id) catch { err => fail .Doc { err: err } }
+}
+
+priv fn doc_number(mut doc: heme.doc.Document, id: pdf.ObjId) -> Option<f64> fails { Error } {
+    doc.number_value(id) catch { err => fail .Doc { err: err } }
+}
+
+priv fn doc_stream_parts(mut doc: heme.doc.Document, id: pdf.ObjId) -> Option<heme.doc.StreamParts> fails { Error } {
+    doc.stream_parts(id) catch { err => fail .Doc { err: err } }
+}
+
+priv fn doc_stream_decode(mut doc: heme.doc.Document, id: pdf.ObjId, limit: u64) -> Option<Vec<u8>> {
+    let res: Result<Vec<u8>, heme.doc.Error> = try {
+        .Ok(doc.stream_decode(id, limit)?)
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn lookup_resource(
+    mut doc: heme.doc.Document,
+    resources: Option<pdf.ObjId>,
+    category: [u8],
+    name: [u8],
+) -> Option<pdf.ObjId> fails { Error } {
+    match resources {
+        .Some(rid) => doc.lookup_in_resources(rid, category, name) catch { err => fail .Doc { err: err } },
+        .None => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum NumField {
+    Missing,
+    Bad,
+    Value(f64),
+}
+
+priv fn num_field(mut doc: heme.doc.Document, dict: pdf.ObjId, key: [u8]) -> NumField fails { Error } {
+    let .Some(raw) = doc.dict_get(dict, key) else {
+        return .Missing
+    }
+    let rid = doc_deref(mut doc, raw)?
+    match doc.obj(rid) {
+        .Int(_) | .Real(_) => match doc_number(mut doc, rid)? {
+            .Some(v) => .Value(v),
+            .None => .Missing,
+        },
+        .Null => .Missing,
+        _ => .Bad,
+    }
+}
+
+priv enum NumArray {
+    Missing,
+    Bad,
+    Values(Vec<f64>),
+}
+
+priv fn num_array(mut doc: heme.doc.Document, dict: pdf.ObjId, key: [u8], max_len: u64) -> NumArray fails { Error } {
+    let .Some(raw) = doc.dict_get(dict, key) else {
+        return .Missing
+    }
+    let rid = doc_deref(mut doc, raw)?
+    match doc.obj(rid) {
+        .Null => return NumArray.Missing,
+        .Array { .. } => {},
+        _ => return NumArray.Bad,
+    }
+    let .Some(items) = doc_array_items(mut doc, rid)? else {
+        return NumArray.Bad
+    }
+    if items.len() > max_len || items.len() == 0u64 {
+        return NumArray.Bad
+    }
+    let out: Vec<f64> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let .Some(item) = items.get_cloned(i) else {
+            return NumArray.Bad
+        }
+        let rid2 = doc_deref(mut doc, item)?
+        match doc.obj(rid2) {
+            .Int(_) | .Real(_) => match doc_number(mut doc, rid2)? {
+                .Some(v) => out.push(v),
+                .None => return NumArray.Bad,
+            },
+            _ => return NumArray.Bad,
+        }
+    }
+    .Values(out)
+}
+
+// --------------------------------------------------------------------------- //
+// Operand stack / operand-container feeding
+// --------------------------------------------------------------------------- //
+
+priv fn push_operand(mut s: Interp, move v: Value) {
+    if s.operand_overflow {
+        return
+    }
+    if s.operands.len() >= MAX_OPERANDS {
+        s.operand_overflow = true
+        s.dl.malformed_ops += 1u64
+        return
+    }
+    s.operands.push(move v)
+}
+
+priv fn reset_operand_state(mut s: Interp) {
+    s.operands.clear()
+    s.containers.clear()
+    s.container_overflow = 0u64
+    s.operand_overflow = false
+}
+
+priv fn check_count(mut s: Interp, n: u64) -> bool {
+    if s.operands.len() != n {
+        s.dl.malformed_ops += 1u64
+        s.operands.clear()
+        return false
+    }
+    true
+}
+
+priv fn take1_num(mut s: Interp) -> Option<f64> {
+    let v = s.operands.pop() catch { std.NotFound {} => return .None }
+    match v {
+        .Num(x) => .Some(x),
+        _ => {
+            s.dl.malformed_ops += 1u64
+            s.operands.clear()
+            .None
+        },
+    }
+}
+
+priv fn take1_name(mut s: Interp) -> Option<Vec<u8>> {
+    let v = s.operands.pop() catch { std.NotFound {} => return .None }
+    match v {
+        .Name(n) => .Some(n),
+        _ => {
+            s.dl.malformed_ops += 1u64
+            s.operands.clear()
+            .None
+        },
+    }
+}
+
+priv fn take2_num(mut s: Interp) -> Option<(f64, f64)> {
+    let .Some(b) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(a) = take1_num(mut s) else {
+        return .None
+    }
+    .Some((a, b))
+}
+
+priv fn take3_num(mut s: Interp) -> Option<(f64, f64, f64)> {
+    let .Some(c) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(b) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(a) = take1_num(mut s) else {
+        return .None
+    }
+    .Some((a, b, c))
+}
+
+priv fn take4_num(mut s: Interp) -> Option<(f64, f64, f64, f64)> {
+    let .Some(d) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(c) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(b) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(a) = take1_num(mut s) else {
+        return .None
+    }
+    .Some((a, b, c, d))
+}
+
+priv fn take6_num(mut s: Interp) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let .Some(f) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(e) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(d) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(c) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(b) = take1_num(mut s) else {
+        return .None
+    }
+    let .Some(a) = take1_num(mut s) else {
+        return .None
+    }
+    .Some((a, b, c, d, e, f))
+}
+
+priv fn discard_operands_ignored(mut s: Interp) {
+    s.operands.clear()
+}
+
+priv fn discard_operands_skip(mut s: Interp) {
+    s.dl.skipped_ops += 1u64
+    s.operands.clear()
+}
+
+// --------------------------------------------------------------------------- //
+// Path construction / paint / clip
+// --------------------------------------------------------------------------- //
+
+priv fn refresh_path_from_user(mut s: Interp) {
+    if !s.path_open {
+        return
+    }
+    match s.path_ctm.invert() {
+        .Some(inv) => s.path_from_user = inv.concat(s.state.ctm),
+        .None => s.path_broken = true,
+    }
+}
+
+priv fn ensure_path(mut s: Interp) fails { Error } {
+    if s.path_broken {
+        emit(mut s.dl, heme.dl.Op.EndPath)?
+        s.path_open = false
+        s.path_broken = false
+        s.has_current = false
+        s.pending_clip = .None
+        s.dl.malformed_ops += 1u64
+    }
+    if !s.path_open {
+        s.path_open = true
+        s.path_ctm = s.state.ctm
+        s.path_from_user = heme.dl.Matrix.identity()
+        s.has_current = false
+    }
+}
+
+priv fn clear_path(mut s: Interp) {
+    s.path_open = false
+    s.path_broken = false
+    s.has_current = false
+    s.pending_clip = .None
+    s.path_from_user = heme.dl.Matrix.identity()
+    s.path_ctm = s.state.ctm
+}
+
+priv fn paint_ctm(s: Interp) -> heme.dl.Matrix {
+    if s.path_open {
+        s.path_ctm
+    } else {
+        s.state.ctm
+    }
+}
+
+priv fn close_current_subpath(mut s: Interp) fails { Error } {
+    if s.path_open && s.has_current {
+        emit(mut s.dl, heme.dl.Op.ClosePath)?
+        s.cur_x = s.sub_x
+        s.cur_y = s.sub_y
+    }
+}
+
+priv fn path_point(s: Interp, x: f64, y: f64) -> (f64, f64) {
+    heme.dl.Matrix.apply(s.path_from_user, x, y)
+}
+
+priv fn emit_clip_if_pending(
+    mut s: Interp,
+    rule_opt: Option<heme.dl.FillRule>,
+    ctm: heme.dl.Matrix,
+) fails { Error } {
+    match rule_opt {
+        .Some(rule) => emit(mut s.dl, heme.dl.Op.ClipOnly { rule: rule, ctm: ctm })?,
+        .None => (),
+    }
+}
+
+priv fn paint_fill(mut s: Interp, rule: heme.dl.FillRule) fails { Error } {
+    let ctm = paint_ctm(s)
+    let clip = s.pending_clip
+    match colour_to_rgb(s.state.fill_colour) {
+        .Some(color) => emit(mut s.dl, heme.dl.Op.Fill {
+            rule: rule,
+            color: color,
+            alpha: clamp01(s.state.fill_alpha),
+            ctm: ctm,
+            clip: clip,
+        })?,
+        .None => {
+            s.dl.skipped_ops += 1u64
+            emit_clip_if_pending(mut s, clip, ctm)?
+        },
+    }
+    clear_path(mut s)
+}
+
+priv fn paint_stroke(mut s: Interp) fails { Error } {
+    let ctm = paint_ctm(s)
+    let clip = s.pending_clip
+    match colour_to_rgb(s.state.stroke_colour) {
+        .Some(color) => emit(mut s.dl, heme.dl.Op.Stroke {
+            color: color,
+            alpha: clamp01(s.state.stroke_alpha),
+            style: s.state.stroke_style,
+            ctm: ctm,
+            clip: clip,
+        })?,
+        .None => {
+            s.dl.skipped_ops += 1u64
+            emit_clip_if_pending(mut s, clip, ctm)?
+        },
+    }
+    clear_path(mut s)
+}
+
+priv fn paint_fill_stroke(mut s: Interp, rule: heme.dl.FillRule) fails { Error } {
+    let ctm = paint_ctm(s)
+    let clip = s.pending_clip
+    let fill_opt = colour_to_rgb(s.state.fill_colour)
+    let stroke_opt = colour_to_rgb(s.state.stroke_colour)
+    match (fill_opt, stroke_opt) {
+        (.Some(fc), .Some(sc)) => {
+            emit(mut s.dl, heme.dl.Op.FillStroke {
+                rule: rule,
+                fill: fc,
+                fill_alpha: clamp01(s.state.fill_alpha),
+                stroke: sc,
+                stroke_alpha: clamp01(s.state.stroke_alpha),
+                style: s.state.stroke_style,
+                ctm: ctm,
+                clip: clip,
+            })?
+        },
+        _ => {
+            s.dl.skipped_ops += 1u64
+            emit_clip_if_pending(mut s, clip, ctm)?
+        },
+    }
+    clear_path(mut s)
+}
+
+priv fn paint_end_path(mut s: Interp) fails { Error } {
+    let ctm = paint_ctm(s)
+    let clip = s.pending_clip
+    match clip {
+        .Some(rule) => emit(mut s.dl, heme.dl.Op.ClipOnly { rule: rule, ctm: ctm })?,
+        .None => emit(mut s.dl, heme.dl.Op.EndPath)?,
+    }
+    clear_path(mut s)
+}
+
+// --------------------------------------------------------------------------- //
+// Colour spaces
+// --------------------------------------------------------------------------- //
+
+priv fn classify_cs_obj(mut doc: heme.doc.Document, id: pdf.ObjId) -> ColourSpaceKind fails { Error } {
+    match doc.obj(id) {
+        .Name(_) => {
+            if doc_name_is(mut doc, id, b"DeviceGray")? || doc_name_is(mut doc, id, b"G")? {
+                .Gray
+            } else if doc_name_is(mut doc, id, b"DeviceRGB")? || doc_name_is(mut doc, id, b"RGB")? {
+                .Rgb
+            } else if doc_name_is(mut doc, id, b"DeviceCMYK")? || doc_name_is(mut doc, id, b"CMYK")? {
+                .Cmyk
+            } else {
+                .Unsupported
+            }
+        },
+        .Array { .. } => {
+            let .Some(items) = doc_array_items(mut doc, id)? else {
+                return .Unsupported
+            }
+            if items.len() == 0u64 {
+                return .Unsupported
+            }
+            let .Some(first) = items.get_cloned(0u64) else {
+                return .Unsupported
+            }
+            let fid = doc_deref(mut doc, first)?
+            classify_cs_obj(mut doc, fid)?
+        },
+        _ => .Unsupported,
+    }
+}
+
+priv fn classify_cs_name(
+    mut doc: heme.doc.Document,
+    resources: Option<pdf.ObjId>,
+    name: [u8],
+) -> ColourSpaceKind fails { Error } {
+    if std.bytes.eq(name, b"DeviceGray") || std.bytes.eq(name, b"G") {
+        return .Gray
+    }
+    if std.bytes.eq(name, b"DeviceRGB") || std.bytes.eq(name, b"RGB") {
+        return .Rgb
+    }
+    if std.bytes.eq(name, b"DeviceCMYK") || std.bytes.eq(name, b"CMYK") {
+        return .Cmyk
+    }
+    if std.bytes.eq(name, b"Pattern") {
+        return .Unsupported
+    }
+    match lookup_resource(mut doc, resources, b"ColorSpace", name)? {
+        .None => .Unsupported,
+        .Some(cid) => classify_cs_obj(mut doc, cid)?,
+    }
+}
+
+priv fn set_colour_space(mut doc: heme.doc.Document, mut s: Interp, name: [u8], stroke: bool) fails { Error } {
+    let kind = classify_cs_name(mut doc, s.resources, name)?
+    if stroke {
+        s.state.stroke_space = kind
+        s.state.stroke_colour = default_colour(kind)
+    } else {
+        s.state.fill_space = kind
+        s.state.fill_colour = default_colour(kind)
+    }
+    if kind == .Unsupported {
+        s.dl.skipped_ops += 1u64
+    }
+}
+
+priv fn set_colour_components(mut s: Interp, stroke: bool) {
+    let space = if stroke {
+        s.state.stroke_space
+    } else {
+        s.state.fill_space
+    }
+    match space {
+        .Gray => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            if stroke { s.state.stroke_colour = .Gray(v) } else { s.state.fill_colour = .Gray(v) }
+        },
+        .Rgb => {
+            if !check_count(mut s, 3u64) {
+                return
+            }
+            let .Some((r, g, b)) = take3_num(mut s) else {
+                return
+            }
+            if stroke { s.state.stroke_colour = .Rgb(r, g, b) } else { s.state.fill_colour = .Rgb(r, g, b) }
+        },
+        .Cmyk => {
+            if !check_count(mut s, 4u64) {
+                return
+            }
+            let .Some((c, m, y, k)) = take4_num(mut s) else {
+                return
+            }
+            if stroke {
+                s.state.stroke_colour = .Cmyk(c, m, y, k)
+            } else {
+                s.state.fill_colour = .Cmyk(c, m, y, k)
+            }
+        },
+        .Unsupported => {
+            s.dl.skipped_ops += 1u64
+            s.operands.clear()
+        },
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// ExtGState / Form XObjects
+// --------------------------------------------------------------------------- //
+
+priv fn apply_extgstate(mut doc: heme.doc.Document, mut s: Interp, name: [u8]) fails { Error } {
+    let .Some(gid) = lookup_resource(mut doc, s.resources, b"ExtGState", name)? else {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    let ok = match doc.obj(gid) {
+        .Dict { .. } => true,
+        _ => false,
+    }
+    if !ok {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    match num_field(mut doc, gid, b"ca")? {
+        .Value(v) => s.state.fill_alpha = clamp01(v),
+        .Bad => s.dl.malformed_ops += 1u64,
+        .Missing => (),
+    }
+    match num_field(mut doc, gid, b"CA")? {
+        .Value(v) => s.state.stroke_alpha = clamp01(v),
+        .Bad => s.dl.malformed_ops += 1u64,
+        .Missing => (),
+    }
+    match num_field(mut doc, gid, b"LW")? {
+        .Value(v) => s.state.stroke_style.width = std.num.max<f64>(0.0, v),
+        .Bad => s.dl.malformed_ops += 1u64,
+        .Missing => (),
+    }
+    match num_field(mut doc, gid, b"LC")? {
+        .Value(v) => {
+            if v == 0.0 {
+                s.state.stroke_style.cap = .Butt
+            } else if v == 1.0 {
+                s.state.stroke_style.cap = .Round
+            } else if v == 2.0 {
+                s.state.stroke_style.cap = .Square
+            } else {
+                s.dl.malformed_ops += 1u64
+            }
+        },
+        .Bad => s.dl.malformed_ops += 1u64,
+        .Missing => (),
+    }
+    match num_field(mut doc, gid, b"LJ")? {
+        .Value(v) => {
+            if v == 0.0 {
+                s.state.stroke_style.join = .Miter
+            } else if v == 1.0 {
+                s.state.stroke_style.join = .Round
+            } else if v == 2.0 {
+                s.state.stroke_style.join = .Bevel
+            } else {
+                s.dl.malformed_ops += 1u64
+            }
+        },
+        .Bad => s.dl.malformed_ops += 1u64,
+        .Missing => (),
+    }
+    match num_field(mut doc, gid, b"ML")? {
+        .Value(v) => s.state.stroke_style.miter = std.num.max<f64>(1.0, v),
+        .Bad => s.dl.malformed_ops += 1u64,
+        .Missing => (),
+    }
+    if doc.dict_get(gid, b"BM") is .Some(raw) {
+        let rid = doc_deref(mut doc, raw)?
+        match doc.obj(rid) {
+            .Null => (),
+            .Name(_) => {
+                if !doc_name_is(mut doc, rid, b"Normal")? {
+                    s.dl.skipped_ops += 1u64
+                }
+            },
+            _ => s.dl.skipped_ops += 1u64,
+        }
+    }
+    if doc.dict_get(gid, b"SMask") is .Some(raw) {
+        let rid = doc_deref(mut doc, raw)?
+        match doc.obj(rid) {
+            .Null => (),
+            .Name(_) => {
+                if !doc_name_is(mut doc, rid, b"None")? {
+                    s.dl.skipped_ops += 1u64
+                }
+            },
+            _ => s.dl.skipped_ops += 1u64,
+        }
+    }
+    if doc.dict_get(gid, b"D") is .Some(raw) {
+        let rid = doc_deref(mut doc, raw)?
+        match doc.obj(rid) {
+            .Null => (),
+            _ => s.dl.skipped_ops += 1u64,
+        }
+    }
+}
+
+priv fn op_do(mut doc: heme.doc.Document, mut s: Interp, name: [u8], depth: u64) fails { Error } {
+    let .Some(xid) = lookup_resource(mut doc, s.resources, b"XObject", name)? else {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    let .Some(parts) = doc_stream_parts(mut doc, xid)? else {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    let dict = parts.dict
+    let .Some(subid) = doc_dict_get_resolved(mut doc, dict, b"Subtype")? else {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    if !doc_name_is(mut doc, subid, b"Form")? {
+        // Image or unknown XObject subtype: recorded-skip (images land in 1.3b/1.4).
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    if depth >= MAX_FORM_DEPTH {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    // Required /BBox.
+    let bbox: Vec<f64> = match num_array(mut doc, dict, b"BBox", 4u64)? {
+        .Values(v) => v,
+        .Missing | .Bad => {
+            s.dl.skipped_ops += 1u64
+            return
+        },
+    }
+    if bbox.len() != 4u64 {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    let b0 = bbox.get_cloned(0u64) ?? 0.0
+    let b1 = bbox.get_cloned(1u64) ?? 0.0
+    let b2 = bbox.get_cloned(2u64) ?? 0.0
+    let b3 = bbox.get_cloned(3u64) ?? 0.0
+    let bx0 = std.num.min<f64>(b0, b2)
+    let by0 = std.num.min<f64>(b1, b3)
+    let bx1 = std.num.max<f64>(b0, b2)
+    let by1 = std.num.max<f64>(b1, b3)
+    if !(bx1 > bx0) || !(by1 > by0) {
+        s.dl.skipped_ops += 1u64
+        return
+    }
+    // Optional /Matrix (default identity).
+    let fm = match num_array(mut doc, dict, b"Matrix", 6u64)? {
+        .Missing => heme.dl.Matrix.identity(),
+        .Values(v) => {
+            if v.len() != 6u64 {
+                s.dl.skipped_ops += 1u64
+                return
+            }
+            heme.dl.Matrix {
+                a: v.get_cloned(0u64) ?? 0.0,
+                b: v.get_cloned(1u64) ?? 0.0,
+                c: v.get_cloned(2u64) ?? 0.0,
+                d: v.get_cloned(3u64) ?? 0.0,
+                e: v.get_cloned(4u64) ?? 0.0,
+                f: v.get_cloned(5u64) ?? 0.0,
+            }
+        },
+        .Bad => {
+            s.dl.skipped_ops += 1u64
+            return
+        },
+    }
+    // Optional /Group (transparency groups are WP 1.7a): record skip, still draw content.
+    if doc.dict_get(dict, b"Group") is .Some(raw) {
+        let gid = doc_deref(mut doc, raw)?
+        match doc.obj(gid) {
+            .Null => (),
+            _ => s.dl.skipped_ops += 1u64,
+        }
+    }
+    // Resources: own if present, else inherit parent (per PDF spec).
+    let parent_res = s.resources
+    let res: Option<pdf.ObjId> = if doc.dict_get(dict, b"Resources") is .Some(raw) {
+        let rid = doc_deref(mut doc, raw)?
+        match doc.obj(rid) {
+            .Dict { .. } => .Some(rid),
+            .Null => parent_res,
+            _ => {
+                s.dl.skipped_ops += 1u64
+                return
+            },
+        }
+    } else {
+        parent_res
+    }
+    // Decode and tokenize the form stream; malformed form content is recorded,
+    // not fatal to the page.
+    let .Some(form_bytes) = doc_stream_decode(mut doc, xid, MAX_FORM_STREAM) else {
+        s.dl.malformed_ops += 1u64
+        return
+    }
+    let tok_res: Result<Vec<heme.content.Token>, heme.content.Error> = try {
+        .Ok(heme.content.tokenize(form_bytes)?)
+    } catch { err => .Err(err) }
+    let form_tokens = match tok_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            s.dl.malformed_ops += 1u64
+            return
+        },
+    }
+    // Forms start with a fresh path (parent path is discarded, documented).
+    if s.path_open || s.has_current || s.pending_clip is .Some(_) {
+        emit(mut s.dl, heme.dl.Op.EndPath)?
+        clear_path(mut s)
+    }
+    let saved_state = clone_gstate(s.state)
+    let saved_res = s.resources
+    let parent_states = std.mem.replace<Vec<GState>>(mut s.states, [])
+    let ctm_form = s.state.ctm.concat(fm)
+    emit(mut s.dl, heme.dl.Op.Save)?
+    // Clip to the form BBox in form space, transformed by CTM at Do * Matrix.
+    emit(mut s.dl, heme.dl.Op.Rect { x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0 })?
+    emit(mut s.dl, heme.dl.Op.ClipOnly { rule: .NonZero, ctm: ctm_form })?
+    s.state.ctm = ctm_form
+    s.resources = res
+    clear_path(mut s)
+    run_tokens(mut doc, mut s, move form_tokens, depth + 1u64)?
+    // Close any unbalanced q from the form in the display list and count it.
+    let leftover = s.states.len()
+    for _ in 0u64..leftover {
+        emit(mut s.dl, heme.dl.Op.Restore)?
+    }
+    if leftover > 0u64 {
+        s.dl.malformed_ops += leftover
+    }
+    s.states = parent_states
+    if s.path_open || s.has_current || s.pending_clip is .Some(_) {
+        emit(mut s.dl, heme.dl.Op.EndPath)?
+        clear_path(mut s)
+    }
+    s.state = saved_state
+    s.resources = saved_res
+    emit(mut s.dl, heme.dl.Op.Restore)?
+}
+
+// --------------------------------------------------------------------------- //
+// Operator dispatch
+// --------------------------------------------------------------------------- //
+
+priv fn dispatch(
+    mut doc: heme.doc.Document,
+    mut s: Interp,
+    token: heme.content.OperatorToken,
+    depth: u64,
+) fails { Error } {
+    match token {
+        .Unknown(_) => {
+            s.dl.unknown_ops += 1u64
+            s.operands.clear()
+        },
+        .Known(id) => dispatch_known(mut doc, mut s, id, depth)?,
+    }
+}
+
+priv fn dispatch_known(
+    mut doc: heme.doc.Document,
+    mut s: Interp,
+    id: heme.content.OperatorId,
+    depth: u64,
+) fails { Error } {
+    match id {
+        .SaveState => {
+            if !s.operands.is_empty() {
+                s.dl.malformed_ops += 1u64
+                s.operands.clear()
+            }
+            if s.states.len() >= MAX_STATE_DEPTH {
+                s.dl.malformed_ops += 1u64
+                s.suppressed_saves += 1u64
+                return
+            }
+            s.states.push(clone_gstate(s.state))
+            emit(mut s.dl, heme.dl.Op.Save)?
+        },
+        .RestoreState => {
+            if !s.operands.is_empty() {
+                s.dl.malformed_ops += 1u64
+                s.operands.clear()
+            }
+            if s.suppressed_saves > 0u64 {
+                s.suppressed_saves -= 1u64
+                return
+            }
+            if s.states.len() == 0u64 {
+                s.dl.malformed_ops += 1u64
+                return
+            }
+            let prev = s.states.pop() catch { std.NotFound {} => return }
+            s.state = prev
+            refresh_path_from_user(mut s)
+            emit(mut s.dl, heme.dl.Op.Restore)?
+        },
+        .Concat => {
+            if !check_count(mut s, 6u64) {
+                return
+            }
+            let .Some((a, b, c, d, e, f)) = take6_num(mut s) else {
+                return
+            }
+            let m = heme.dl.Matrix { a: a, b: b, c: c, d: d, e: e, f: f }
+            s.state.ctm = s.state.ctm.concat(m)
+            refresh_path_from_user(mut s)
+        },
+        .MoveTo => {
+            if !check_count(mut s, 2u64) {
+                return
+            }
+            let .Some((x, y)) = take2_num(mut s) else {
+                return
+            }
+            ensure_path(mut s)?
+            let (px, py) = path_point(s, x, y)
+            emit(mut s.dl, heme.dl.Op.MoveTo { x: px, y: py })?
+            s.has_current = true
+            s.cur_x = px
+            s.cur_y = py
+            s.sub_x = px
+            s.sub_y = py
+        },
+        .LineTo => {
+            if !check_count(mut s, 2u64) {
+                return
+            }
+            let .Some((x, y)) = take2_num(mut s) else {
+                return
+            }
+            if !s.path_open || !s.has_current {
+                s.dl.malformed_ops += 1u64
+                return
+            }
+            ensure_path(mut s)?
+            let (px, py) = path_point(s, x, y)
+            emit(mut s.dl, heme.dl.Op.LineTo { x: px, y: py })?
+            s.cur_x = px
+            s.cur_y = py
+        },
+        .CurveTo => {
+            if !check_count(mut s, 6u64) {
+                return
+            }
+            let .Some((x1, y1, x2, y2, x3, y3)) = take6_num(mut s) else {
+                return
+            }
+            if !s.path_open || !s.has_current {
+                s.dl.malformed_ops += 1u64
+                return
+            }
+            ensure_path(mut s)?
+            let (p1x, p1y) = path_point(s, x1, y1)
+            let (p2x, p2y) = path_point(s, x2, y2)
+            let (p3x, p3y) = path_point(s, x3, y3)
+            emit(mut s.dl, heme.dl.Op.CurveTo {
+                x1: p1x,
+                y1: p1y,
+                x2: p2x,
+                y2: p2y,
+                x3: p3x,
+                y3: p3y,
+            })?
+            s.cur_x = p3x
+            s.cur_y = p3y
+        },
+        .CurveToV => {
+            if !check_count(mut s, 4u64) {
+                return
+            }
+            let .Some((x2, y2, x3, y3)) = take4_num(mut s) else {
+                return
+            }
+            if !s.path_open || !s.has_current {
+                s.dl.malformed_ops += 1u64
+                return
+            }
+            ensure_path(mut s)?
+            let (p2x, p2y) = path_point(s, x2, y2)
+            let (p3x, p3y) = path_point(s, x3, y3)
+            emit(mut s.dl, heme.dl.Op.CurveTo {
+                x1: s.cur_x,
+                y1: s.cur_y,
+                x2: p2x,
+                y2: p2y,
+                x3: p3x,
+                y3: p3y,
+            })?
+            s.cur_x = p3x
+            s.cur_y = p3y
+        },
+        .CurveToY => {
+            if !check_count(mut s, 4u64) {
+                return
+            }
+            let .Some((x1, y1, x3, y3)) = take4_num(mut s) else {
+                return
+            }
+            if !s.path_open || !s.has_current {
+                s.dl.malformed_ops += 1u64
+                return
+            }
+            ensure_path(mut s)?
+            let (p1x, p1y) = path_point(s, x1, y1)
+            let (p3x, p3y) = path_point(s, x3, y3)
+            emit(mut s.dl, heme.dl.Op.CurveTo {
+                x1: p1x,
+                y1: p1y,
+                x2: p3x,
+                y2: p3y,
+                x3: p3x,
+                y3: p3y,
+            })?
+            s.cur_x = p3x
+            s.cur_y = p3y
+        },
+        .Rect => {
+            if !check_count(mut s, 4u64) {
+                return
+            }
+            let .Some((x, y, w, h)) = take4_num(mut s) else {
+                return
+            }
+            ensure_path(mut s)?
+            let is_id = s.path_from_user == heme.dl.Matrix.identity()
+            if is_id {
+                let rx0 = std.num.min<f64>(x, x + w)
+                let ry0 = std.num.min<f64>(y, y + h)
+                let rx1 = std.num.max<f64>(x, x + w)
+                let ry1 = std.num.max<f64>(y, y + h)
+                emit(mut s.dl, heme.dl.Op.Rect { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0 })?
+                let (px, py) = path_point(s, x, y)
+                s.has_current = true
+                s.cur_x = px
+                s.cur_y = py
+                s.sub_x = px
+                s.sub_y = py
+            } else {
+                let (p0x, p0y) = path_point(s, x, y)
+                let (p1x, p1y) = path_point(s, x + w, y)
+                let (p2x, p2y) = path_point(s, x + w, y + h)
+                let (p3x, p3y) = path_point(s, x, y + h)
+                emit(mut s.dl, heme.dl.Op.MoveTo { x: p0x, y: p0y })?
+                emit(mut s.dl, heme.dl.Op.LineTo { x: p1x, y: p1y })?
+                emit(mut s.dl, heme.dl.Op.LineTo { x: p2x, y: p2y })?
+                emit(mut s.dl, heme.dl.Op.LineTo { x: p3x, y: p3y })?
+                emit(mut s.dl, heme.dl.Op.ClosePath)?
+                s.has_current = true
+                s.cur_x = p0x
+                s.cur_y = p0y
+                s.sub_x = p0x
+                s.sub_y = p0y
+            }
+        },
+        .ClosePath => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            if !s.path_open || !s.has_current {
+                s.dl.malformed_ops += 1u64
+                return
+            }
+            emit(mut s.dl, heme.dl.Op.ClosePath)?
+            s.cur_x = s.sub_x
+            s.cur_y = s.sub_y
+        },
+        .Fill => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_fill(mut s, .NonZero)?
+        },
+        .FillCompat => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_fill(mut s, .NonZero)?
+        },
+        .FillEvenOdd => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_fill(mut s, .EvenOdd)?
+        },
+        .FillStroke => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_fill_stroke(mut s, .NonZero)?
+        },
+        .FillStrokeEvenOdd => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_fill_stroke(mut s, .EvenOdd)?
+        },
+        .CloseFillStroke => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            close_current_subpath(mut s)?
+            paint_fill_stroke(mut s, .NonZero)?
+        },
+        .CloseFillStrokeEvenOdd => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            close_current_subpath(mut s)?
+            paint_fill_stroke(mut s, .EvenOdd)?
+        },
+        .Stroke => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_stroke(mut s)?
+        },
+        .CloseStroke => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            close_current_subpath(mut s)?
+            paint_stroke(mut s)?
+        },
+        .EndPath => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            paint_end_path(mut s)?
+        },
+        .Clip => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            s.pending_clip = .Some(.NonZero)
+        },
+        .ClipEvenOdd => {
+            if !check_count(mut s, 0u64) {
+                return
+            }
+            s.pending_clip = .Some(.EvenOdd)
+        },
+        .ExtGState => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(name) = take1_name(mut s) else {
+                return
+            }
+            apply_extgstate(mut doc, mut s, name.view_of())?
+        },
+        .GrayFill => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            s.state.fill_space = .Gray
+            s.state.fill_colour = .Gray(v)
+        },
+        .GrayStroke => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            s.state.stroke_space = .Gray
+            s.state.stroke_colour = .Gray(v)
+        },
+        .RgbFill => {
+            if !check_count(mut s, 3u64) {
+                return
+            }
+            let .Some((r, g, b)) = take3_num(mut s) else {
+                return
+            }
+            s.state.fill_space = .Rgb
+            s.state.fill_colour = .Rgb(r, g, b)
+        },
+        .RgbStroke => {
+            if !check_count(mut s, 3u64) {
+                return
+            }
+            let .Some((r, g, b)) = take3_num(mut s) else {
+                return
+            }
+            s.state.stroke_space = .Rgb
+            s.state.stroke_colour = .Rgb(r, g, b)
+        },
+        .CmykFill => {
+            if !check_count(mut s, 4u64) {
+                return
+            }
+            let .Some((c, m, y, k)) = take4_num(mut s) else {
+                return
+            }
+            s.state.fill_space = .Cmyk
+            s.state.fill_colour = .Cmyk(c, m, y, k)
+        },
+        .CmykStroke => {
+            if !check_count(mut s, 4u64) {
+                return
+            }
+            let .Some((c, m, y, k)) = take4_num(mut s) else {
+                return
+            }
+            s.state.stroke_space = .Cmyk
+            s.state.stroke_colour = .Cmyk(c, m, y, k)
+        },
+        .ColorSpaceFill => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(name) = take1_name(mut s) else {
+                return
+            }
+            set_colour_space(mut doc, mut s, name.view_of(), false)?
+        },
+        .ColorSpaceStroke => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(name) = take1_name(mut s) else {
+                return
+            }
+            set_colour_space(mut doc, mut s, name.view_of(), true)?
+        },
+        .ColorFill => set_colour_components(mut s, false),
+        .ColorFillN => set_colour_components(mut s, false),
+        .ColorStroke => set_colour_components(mut s, true),
+        .ColorStrokeN => set_colour_components(mut s, true),
+        .BeginText | .EndText | .TextFont | .TextMatrix | .TextMove | .TextMoveLeading | .TextNextLine
+        | .TextLeading | .TextCharSpacing | .TextWordSpacing | .TextHorizontalScale | .TextRise
+        | .TextRenderMode | .TextShow | .TextShowArray | .TextNextLineShow
+        | .TextNextLineShowSpacing => discard_operands_skip(mut s),
+        .Type3Glyph | .Type3GlyphColor => discard_operands_ignored(mut s),
+        .XObject => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(name) = take1_name(mut s) else {
+                return
+            }
+            op_do(mut doc, mut s, name.view_of(), depth)?
+        },
+        .Shading => discard_operands_skip(mut s),
+        .MarkedBegin | .MarkedBeginProps | .MarkedEnd | .MarkedPoint | .MarkedPointProps => discard_operands_ignored(mut s),
+        .InlineBegin | .InlineData | .InlineEnd => discard_operands_skip(mut s),
+        .Dash => discard_operands_skip(mut s),
+        .RenderingIntent => discard_operands_ignored(mut s),
+        .Flatness => discard_operands_ignored(mut s),
+        .LineWidth => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            s.state.stroke_style.width = std.num.max<f64>(0.0, v)
+        },
+        .LineCap => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            if v == 0.0 {
+                s.state.stroke_style.cap = .Butt
+            } else if v == 1.0 {
+                s.state.stroke_style.cap = .Round
+            } else if v == 2.0 {
+                s.state.stroke_style.cap = .Square
+            } else {
+                s.dl.malformed_ops += 1u64
+            }
+        },
+        .LineJoin => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            if v == 0.0 {
+                s.state.stroke_style.join = .Miter
+            } else if v == 1.0 {
+                s.state.stroke_style.join = .Round
+            } else if v == 2.0 {
+                s.state.stroke_style.join = .Bevel
+            } else {
+                s.dl.malformed_ops += 1u64
+            }
+        },
+        .MiterLimit => {
+            if !check_count(mut s, 1u64) {
+                return
+            }
+            let .Some(v) = take1_num(mut s) else {
+                return
+            }
+            s.state.stroke_style.miter = std.num.max<f64>(1.0, v)
+        },
+        .CompatBegin | .CompatEnd => discard_operands_ignored(mut s),
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Token stream feeding
+// --------------------------------------------------------------------------- //
+
+priv fn run_tokens(
+    mut doc: heme.doc.Document,
+    mut s: Interp,
+    move tokens: Vec<heme.content.Token>,
+    depth: u64,
+) fails { Error } {
+    for tok in move tokens {
+        match move tok.kind {
+            .Int(v) => {
+                if s.containers.len() == 0u64 && s.container_overflow == 0u64 {
+                    push_operand(mut s, Value.Num(v.to_f64()))
+                }
+            },
+            .Real(v) => {
+                if s.containers.len() == 0u64 && s.container_overflow == 0u64 {
+                    push_operand(mut s, Value.Num(v))
+                }
+            },
+            .Name(v) => {
+                if s.containers.len() == 0u64 && s.container_overflow == 0u64 {
+                    push_operand(mut s, Value.Name(v))
+                }
+            },
+            .LiteralString(_) | .HexString(_) => {
+                if s.containers.len() == 0u64 && s.container_overflow == 0u64 {
+                    push_operand(mut s, Value.Str)
+                }
+            },
+            .Bool(v) => {
+                if s.containers.len() == 0u64 && s.container_overflow == 0u64 {
+                    push_operand(mut s, Value.Bool(v))
+                }
+            },
+            .Null => {
+                if s.containers.len() == 0u64 && s.container_overflow == 0u64 {
+                    push_operand(mut s, Value.Null)
+                }
+            },
+            .ArrayStart => {
+                if s.container_overflow > 0u64 || s.containers.len() >= MAX_OPERAND_DEPTH {
+                    if s.container_overflow == 0u64 {
+                        s.dl.malformed_ops += 1u64
+                    }
+                    s.container_overflow += 1u64
+                } else {
+                    s.containers.push(1u8)
+                }
+            },
+            .ArrayEnd => {
+                if s.container_overflow > 0u64 {
+                    s.container_overflow -= 1u64
+                } else if s.containers.len() == 0u64
+                    || s.containers.get_cloned(s.containers.len() - 1u64) != .Some(1u8) {
+                    s.dl.malformed_ops += 1u64
+                    reset_operand_state(mut s)
+                } else {
+                    let n = s.containers.len()
+                    s.containers.truncate(n - 1u64)
+                    if s.containers.len() == 0u64 {
+                        push_operand(mut s, Value.Array)
+                    }
+                }
+            },
+            .DictStart => {
+                if s.container_overflow > 0u64 || s.containers.len() >= MAX_OPERAND_DEPTH {
+                    if s.container_overflow == 0u64 {
+                        s.dl.malformed_ops += 1u64
+                    }
+                    s.container_overflow += 1u64
+                } else {
+                    s.containers.push(2u8)
+                }
+            },
+            .DictEnd => {
+                if s.container_overflow > 0u64 {
+                    s.container_overflow -= 1u64
+                } else if s.containers.len() == 0u64
+                    || s.containers.get_cloned(s.containers.len() - 1u64) != .Some(2u8) {
+                    s.dl.malformed_ops += 1u64
+                    reset_operand_state(mut s)
+                } else {
+                    let n = s.containers.len()
+                    s.containers.truncate(n - 1u64)
+                    if s.containers.len() == 0u64 {
+                        push_operand(mut s, Value.Dict)
+                    }
+                }
+            },
+            .Operator(op) => {
+                if s.containers.len() > 0u64 || s.container_overflow > 0u64 {
+                    s.dl.malformed_ops += 1u64
+                    reset_operand_state(mut s)
+                } else if s.operand_overflow {
+                    reset_operand_state(mut s)
+                } else {
+                    dispatch(mut doc, mut s, op, depth)?
+                    s.operands.clear()
+                }
+            },
+            .InlineImage(_) => {
+                if s.containers.len() > 0u64 || s.container_overflow > 0u64 {
+                    s.dl.malformed_ops += 1u64
+                    reset_operand_state(mut s)
+                } else if s.operand_overflow {
+                    reset_operand_state(mut s)
+                } else {
+                    s.dl.skipped_ops += 1u64
+                    s.operands.clear()
+                }
+            },
+        }
+    }
+    if s.containers.len() > 0u64 || s.container_overflow > 0u64 || s.operand_overflow {
+        s.dl.malformed_ops += 1u64
+        reset_operand_state(mut s)
+    }
+    if !s.operands.is_empty() {
+        s.dl.malformed_ops += 1u64
+        s.operands.clear()
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Public entry point
+// --------------------------------------------------------------------------- //
+
+/// Interprets one page's content stream into a frozen WP 1.2a display list.
+/// Page coordinates are PDF default user space (unrotated, CropBox not
+/// applied); `DisplayList.media`/`crop`/`rotate` carry the page geometry for
+/// the page/raster stage. Structural document/content failures fail; malformed
+/// operand sequences are recovered and counted.
+pub fn interpret_page(mut doc: heme.doc.Document, page: u64) -> heme.dl.DisplayList fails { Error } {
+    let media_r = doc.page_box(page) catch { err => fail .Doc { err: err } }
+    let crop_r = doc.page_crop_box(page) catch { err => fail .Doc { err: err } }
+    let rotate = doc.page_rotate(page) catch { err => fail .Doc { err: err } }
+    let resources = doc.page_resources(page) catch { err => fail .Doc { err: err } }
+    let content = doc.page_content(page) catch { err => fail .Doc { err: err } }
+    let media = heme.dl.Rect { x0: media_r.x0, y0: media_r.y0, x1: media_r.x1, y1: media_r.y1 }
+    let crop_raw = heme.dl.Rect { x0: crop_r.x0, y0: crop_r.y0, x1: crop_r.x1, y1: crop_r.y1 }
+    let crop = media.intersect(crop_raw)
+    let tokens_res: Result<Vec<heme.content.Token>, heme.content.Error> = try {
+        .Ok(heme.content.tokenize(content)?)
+    } catch { err => .Err(err) }
+    let tokens = match tokens_res {
+        .Ok(v) => v,
+        .Err(err) => fail .Content { err: err },
+    }
+    let s = new_interp(media, crop, rotate, resources)
+    run_tokens(mut doc, mut s, move tokens, 0u64)?
+    // Balance any unbalanced q at end of content in the display list.
+    let leftover = s.states.len() + s.suppressed_saves
+    for _ in 0u64..leftover {
+        emit(mut s.dl, heme.dl.Op.Restore)?
+    }
+    if leftover > 0u64 {
+        s.dl.malformed_ops += leftover
+    }
+    s.dl
+}
