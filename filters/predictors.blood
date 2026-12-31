@@ -1,0 +1,137 @@
+namespace heme.filters
+
+/// Maximum decoded bytes accepted by a single stream or filter stage.
+pub const MAX_DECODED_BYTES: u64 = 134_217_728
+/// Maximum decoded bytes in one predictor row.
+pub const MAX_ROW_BYTES: u64 = 16_777_216
+/// Maximum predictor /Columns value.
+pub const MAX_COLUMNS: u64 = 1_000_000
+/// Maximum filters in one stream chain (matches `pkg/pdf`).
+pub const MAX_CHAIN: u64 = 8
+
+/// `/DecodeParms` values that affect byte filters (predictors + LZW EarlyChange).
+@derive(Copy, Eq, Show)
+pub struct PredictorParms {
+    pub predictor: u64 = 1
+    pub colors: u64 = 1
+    pub bits_per_component: u64 = 8
+    pub columns: u64 = 1
+    pub early_change: bool = true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_byte(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+@inline(always)
+priv fn paeth_byte(a: u8, b: u8, c: u8) -> u8 {
+    let da = b.to_i64() - c.to_i64()
+    let db = a.to_i64() - c.to_i64()
+    let pa = if da < 0i64 { -da } else { da }
+    let pb = if db < 0i64 { -db } else { db }
+    let dc = da + db
+    let pc = if dc < 0i64 { -dc } else { dc }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Reverses a PDF predictor (1 = none, 2 = TIFF, 10..15 = PNG) over `data`.
+/// Geometry limits match `pkg/pdf` (`colors` 1..16, `columns` <= 1,000,000,
+/// row width <= 16 MiB, TIFF 2 only at 8 bits per component). PNG predictors
+/// 10..15 honour each row's filter-type byte (0 None, 1 Sub, 2 Up, 3 Average,
+/// 4 Paeth), matching how `pkg/pdf` applies `/DecodeParms`.
+pub fn apply_predictor(p: PredictorParms, data: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if p.predictor == 1u64 {
+        if data.len() > limit {
+            fail .LimitExceeded { limit }
+        }
+        return data.to_vec()
+    }
+    let colors = p.colors
+    let bpc = p.bits_per_component
+    let columns = p.columns
+    if colors == 0u64 || colors > 16u64 {
+        fail .BadPredictorParams { what: 1u8, value: colors }
+    }
+    if bpc != 1u64 && bpc != 2u64 && bpc != 4u64 && bpc != 8u64 && bpc != 16u64 {
+        fail .BadPredictorParams { what: 2u8, value: bpc }
+    }
+    if columns == 0u64 || columns > MAX_COLUMNS {
+        fail .BadPredictorParams { what: 3u8, value: columns }
+    }
+    let bpp = (colors * bpc + 7u64) / 8u64
+    let row_bits = columns * colors * bpc
+    let row_bytes = (row_bits + 7u64) / 8u64
+    if row_bytes == 0u64 || row_bytes > MAX_ROW_BYTES {
+        fail .BadPredictorParams { what: 4u8, value: row_bytes }
+    }
+    if p.predictor == 2u64 {
+        if bpc != 8u64 {
+            fail .BadPredictorParams { what: 5u8, value: bpc }
+        }
+        if data.len() % row_bytes != 0u64 {
+            fail .BadPredictorData { at: data.len() }
+        }
+        let total = data.len()
+        if total > limit {
+            fail .LimitExceeded { limit }
+        }
+        let out: Vec<u8> = Vec.filled(total, 0u8)
+        let dst: [u8] = out.slice_mut(0u64, total)
+        let rows = total / row_bytes
+        for r in 0u64..rows {
+            let base = r * row_bytes
+            for c in 0u64..row_bytes {
+                let raw = data[base + c]
+                let left: u8 = if c >= bpp { dst[base + c - bpp] } else { 0u8 }
+                dst[base + c] = add_byte(raw, left)
+            }
+        }
+        return out
+    }
+    if p.predictor >= 10u64 && p.predictor <= 15u64 {
+        let stride = row_bytes + 1u64
+        if data.len() % stride != 0u64 {
+            fail .BadPredictorData { at: data.len() }
+        }
+        let rows = data.len() / stride
+        let total = rows * row_bytes
+        if total > limit {
+            fail .LimitExceeded { limit }
+        }
+        let out: Vec<u8> = Vec.filled(total, 0u8)
+        let dst: [u8] = out.slice_mut(0u64, total)
+        for r in 0u64..rows {
+            let src_base = r * stride
+            let dst_base = r * row_bytes
+            let filt = data[src_base]
+            if filt > 4u8 {
+                fail .BadPredictorData { at: src_base }
+            }
+            for c in 0u64..row_bytes {
+                let raw = data[src_base + 1u64 + c]
+                let left: u8 = if c >= bpp { dst[dst_base + c - bpp] } else { 0u8 }
+                let up: u8 = if r > 0u64 { dst[dst_base - row_bytes + c] } else { 0u8 }
+                let up_left: u8 = if r > 0u64 && c >= bpp { dst[dst_base - row_bytes + c - bpp] } else { 0u8 }
+                let val: u8 = match filt {
+                    0u8 => raw,
+                    1u8 => add_byte(raw, left),
+                    2u8 => add_byte(raw, up),
+                    3u8 => add_byte(raw, ((left.to_u32() + up.to_u32()) >> 1u32).to_u8()),
+                    4u8 => add_byte(raw, paeth_byte(left, up, up_left)),
+                    _ => raw,
+                }
+                dst[dst_base + c] = val
+            }
+        }
+        return out
+    }
+    fail .UnsupportedPredictor { predictor: p.predictor }
+}

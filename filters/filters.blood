@@ -1,0 +1,531 @@
+namespace heme.filters
+
+/// Stream filter kinds recognized by name (ISO 32000-1 Table 5 + 7.4).
+@derive(Copy, Eq, Show)
+pub enum FilterKind {
+    Flate,
+    AsciiHex,
+    Ascii85,
+    RunLength,
+    Lzw,
+    Dct,
+    Ccitt,
+    Jbig2,
+    Jpx,
+    Crypt,
+    Unknown,
+}
+
+/// One filter stage with its `/DecodeParms` predictor settings.
+@derive(Copy, Eq, Show)
+pub struct Stage {
+    pub kind: FilterKind
+    pub parms: PredictorParms
+}
+
+/// A decoded JPEG from `DCTDecode`, as straight RGBA8 rows.
+pub struct JpegImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated { at: u64 },
+    BadHexDigit { at: u64 },
+    BadAscii85 { at: u64 },
+    BadRunLength { at: u64 },
+    BadLzw { at: u64 },
+    MissingEod { filter: u8 },
+    LimitExceeded { limit: u64 },
+    BadFlate { what: u8 },
+    BadPredictorParams { what: u8, value: u64 },
+    BadPredictorData { at: u64 },
+    UnsupportedPredictor { predictor: u64 },
+    UnsupportedFilter { kind: FilterKind },
+    TooManyFilters { count: u64 },
+    BadEarlyChange { value: u64 },
+    Dct { err: image.Error },
+    DctScale { scale: u32 },
+    BadInline { at: u64 },
+}
+
+pub fn format_error(e: Error) -> str {
+    match e {
+        .Truncated { at } => "truncated filter input at byte $at",
+        .BadHexDigit { at } => "invalid ASCIIHex digit at byte $at",
+        .BadAscii85 { at } => "invalid ASCII85 data at byte $at",
+        .BadRunLength { at } => "invalid RunLength data at byte $at",
+        .BadLzw { at } => "invalid LZW code at byte $at",
+        .MissingEod { filter } => "missing end-of-data marker (filter code $filter)",
+        .LimitExceeded { limit } => "decoded size exceeds limit $limit",
+        .BadFlate { what } => "FlateDecode failed (reason $what)",
+        .BadPredictorParams { what, value } => "invalid predictor parameter $what = $value",
+        .BadPredictorData { at } => "invalid predictor data at byte $at",
+        .UnsupportedPredictor { predictor } => "unsupported predictor $predictor",
+        .UnsupportedFilter { kind } => "unsupported filter $kind",
+        .TooManyFilters { count } => "filter chain too long ($count)",
+        .BadEarlyChange { value } => "invalid LZW EarlyChange $value",
+        .Dct { err } => "DCTDecode failed: $err",
+        .DctScale { scale } => "invalid JPEG scale $scale (expected 1, 2, 4 or 8)",
+        .BadInline { at } => "malformed inline image data at byte $at",
+    }
+}
+
+@inline(always)
+priv fn is_pdf_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+@inline(always)
+priv fn is_pdf_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+@inline(always)
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10u8
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10u8
+    }
+    255u8
+}
+
+/// Maps a PDF filter name (without the slash) to its kind, including abbreviations.
+pub fn filter_kind(name: [u8]) -> FilterKind {
+    if std.bytes.eq(name, b"FlateDecode") || std.bytes.eq(name, b"Fl") {
+        .Flate
+    } else if std.bytes.eq(name, b"ASCIIHexDecode") || std.bytes.eq(name, b"AHx") {
+        .AsciiHex
+    } else if std.bytes.eq(name, b"ASCII85Decode") || std.bytes.eq(name, b"A85") {
+        .Ascii85
+    } else if std.bytes.eq(name, b"RunLengthDecode") || std.bytes.eq(name, b"RL") {
+        .RunLength
+    } else if std.bytes.eq(name, b"LZWDecode") || std.bytes.eq(name, b"LZW") {
+        .Lzw
+    } else if std.bytes.eq(name, b"DCTDecode") || std.bytes.eq(name, b"DCT") {
+        .Dct
+    } else if std.bytes.eq(name, b"CCITTFaxDecode") || std.bytes.eq(name, b"CCF") {
+        .Ccitt
+    } else if std.bytes.eq(name, b"JBIG2Decode") {
+        .Jbig2
+    } else if std.bytes.eq(name, b"JPXDecode") {
+        .Jpx
+    } else if std.bytes.eq(name, b"Crypt") {
+        .Crypt
+    } else {
+        .Unknown
+    }
+}
+
+/// ASCIIHexDecode (ISO 32000-1 7.4.2): whitespace ignored, `>` ends data (EOF also
+/// ends it, matching `pkg/pdf`), an odd trailing digit is padded with a zero nibble.
+pub fn decode_ascii_hex(raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let cap = std.num.min<u64>(raw.len() / 2u64 + 1u64, limit)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let have_hi = false
+    let hi: u8 = 0u8
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '>' {
+            break
+        }
+        if is_pdf_ws(b) {
+            continue
+        }
+        let d = hex_nibble(b)
+        if d == 255u8 {
+            fail .BadHexDigit { at: i }
+        }
+        if !have_hi {
+            hi = d
+            have_hi = true
+        } else {
+            if out.len() >= limit {
+                fail .LimitExceeded { limit }
+            }
+            out.push_byte((hi << 4u8) | d)
+            have_hi = false
+        }
+    }
+    if have_hi {
+        if out.len() >= limit {
+            fail .LimitExceeded { limit }
+        }
+        out.push_byte(hi << 4u8)
+    }
+    out.into_vec()
+}
+
+@inline(always)
+priv fn push_be32(mut out: std.bytes.Bytes, v: u32, limit: u64) fails { Error } {
+    if out.len() > limit || 4u64 > limit - out.len() {
+        fail .LimitExceeded { limit }
+    }
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+/// ASCII85Decode (ISO 32000-1 7.4.3): `z` shorthand for four zero bytes, `~>` EOD.
+/// Whitespace is ignored; incomplete groups at `~>` emit count-1 bytes; missing `~>`
+/// or an invalid character fails. Trailing bytes after `~>` are ignored.
+pub fn decode_ascii85(raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let cap = std.num.min<u64>(raw.len() / 5u64 * 4u64 + 4u64, limit)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let acc: u64 = 0u64
+    let group: u64 = 0u64
+    let done = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if is_pdf_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == '~' {
+            if i + 1u64 >= raw.len() || raw[i + 1u64] != '>' {
+                fail .BadAscii85 { at: i }
+            }
+            if group == 1u64 {
+                fail .BadAscii85 { at: i }
+            }
+            if group >= 2u64 {
+                let padded = acc
+                let k = group
+                while k < 5u64 {
+                    padded = padded * 85u64 + 84u64
+                    k += 1u64
+                }
+                if padded > 0xFFFF_FFFFu64 {
+                    fail .BadAscii85 { at: i }
+                }
+                let emit = group - 1u64
+                if out.len() > limit || emit > limit - out.len() {
+                    fail .LimitExceeded { limit }
+                }
+                let v = padded.to_u32()
+                let bytes: [u8; 4] = [
+                    ((v >> 24u32) & 0xFFu32).to_u8(),
+                    ((v >> 16u32) & 0xFFu32).to_u8(),
+                    ((v >> 8u32) & 0xFFu32).to_u8(),
+                    (v & 0xFFu32).to_u8(),
+                ]
+                for j in 0u64..emit {
+                    out.push_byte(bytes[j])
+                }
+            }
+            done = true
+            break
+        }
+        if b == 'z' {
+            if group != 0u64 {
+                fail .BadAscii85 { at: i }
+            }
+            if out.len() > limit || 4u64 > limit - out.len() {
+                fail .LimitExceeded { limit }
+            }
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            i += 1u64
+            continue
+        }
+        if b < '!' || b > 'u' {
+            fail .BadAscii85 { at: i }
+        }
+        acc = acc * 85u64 + (b - '!').to_u64()
+        group += 1u64
+        if group == 5u64 {
+            if acc > 0xFFFF_FFFFu64 {
+                fail .BadAscii85 { at: i }
+            }
+            push_be32(mut out, acc.to_u32(), limit)?
+            acc = 0u64
+            group = 0u64
+        }
+        i += 1u64
+    }
+    if !done {
+        fail .MissingEod { filter: 2u8 }
+    }
+    out.into_vec()
+}
+
+/// RunLengthDecode (ISO 32000-1 7.4.5): length 0..127 copies the next len+1 bytes,
+/// 129..255 repeats the next byte 257-len times, 128 is EOD.
+pub fn decode_run_length(raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    let cap = std.num.min<u64>(raw.len(), limit)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = 0u64
+    let done = false
+    while i < raw.len() {
+        let len = raw[i]
+        i += 1u64
+        if len == 128u8 {
+            done = true
+            break
+        }
+        if len <= 127u8 {
+            let count = len.to_u64() + 1u64
+            if count > raw.len() - i {
+                fail .Truncated { at: raw.len() }
+            }
+            if out.len() > limit || count > limit - out.len() {
+                fail .LimitExceeded { limit }
+            }
+            out.push_bytes(raw[i..(i + count)])
+            i += count
+        } else {
+            let count = 257u64 - len.to_u64()
+            if i >= raw.len() {
+                fail .Truncated { at: raw.len() }
+            }
+            let b = raw[i]
+            i += 1u64
+            if out.len() > limit || count > limit - out.len() {
+                fail .LimitExceeded { limit }
+            }
+            for _ in 0u64..count {
+                out.push_byte(b)
+            }
+        }
+    }
+    if !done {
+        fail .MissingEod { filter: 3u8 }
+    }
+    out.into_vec()
+}
+
+priv fn lzw_fill_stack(
+    code: u32,
+    prefix: [u16],
+    suffix: [u8],
+    length: [u16],
+    mut stack: [u8],
+) -> u64 fails { Error } {
+    if code >= 4096u32 {
+        fail .BadLzw { at: code.to_u64() }
+    }
+    let n = length[code].to_u64()
+    if n == 0u64 || n > 4096u64 {
+        fail .BadLzw { at: code.to_u64() }
+    }
+    let k: u64 = n
+    let cur: u32 = code
+    let steps: u64 = 0u64
+    while k > 0u64 {
+        let idx = cur.to_u64()
+        if idx >= 4096u64 || steps >= 4096u64 {
+            fail .BadLzw { at: cur.to_u64() }
+        }
+        stack[k - 1u64] = suffix[idx]
+        k -= 1u64
+        steps += 1u64
+        if k > 0u64 {
+            cur = prefix[idx].to_u32()
+        }
+    }
+    n
+}
+
+priv fn lzw_emit(
+    code: u32,
+    prefix: [u16],
+    suffix: [u8],
+    length: [u16],
+    mut out: std.bytes.Bytes,
+    limit: u64,
+) -> u8 fails { Error } {
+    let stack: [u8; 4096] = [0u8; 4096]
+    let n = lzw_fill_stack(code, prefix, suffix, length, mut stack)?
+    if out.len() > limit || n > limit - out.len() {
+        fail .LimitExceeded { limit }
+    }
+    out.push_bytes(stack[0..n])
+    stack[0]
+}
+
+/// LZWDecode (ISO 32000-1 7.4.4): 9..12-bit big-endian codes, table reset at 4096
+/// entries, code 256 clears, code 257 ends. `early_change` is the PDF `/EarlyChange`
+/// flag (true = switch code width one entry early, at 511/1023/2047 decoder entries).
+pub fn decode_lzw(raw: [u8], early_change: bool, limit: u64) -> Vec<u8> fails { Error } {
+    let prefix: [u16; 4096] = [0u16; 4096]
+    let suffix: [u8; 4096] = [0u8; 4096]
+    let length: [u16; 4096] = [0u16; 4096]
+    for i in 0u64..256u64 {
+        suffix[i] = i.to_u8()
+        length[i] = 1u16
+    }
+    let cap = std.num.min<u64>(raw.len() * 2u64, limit)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let ec: u32 = if early_change { 1u32 } else { 0u32 }
+    let bit_buf: u64 = 0u64
+    let bit_count: u32 = 0u32
+    let pos: u64 = 0u64
+    let width: u32 = 9u32
+    let next_code: u32 = 258u32
+    let prev: i32 = -1i32
+    let done = false
+    while !done {
+        while bit_count < width {
+            if pos >= raw.len() {
+                if bit_count == 0u32 {
+                    fail .MissingEod { filter: 4u8 }
+                }
+                fail .Truncated { at: raw.len() }
+            }
+            bit_buf = (bit_buf << 8u8) | raw[pos].to_u64()
+            pos += 1u64
+            bit_count += 8u32
+        }
+        let shift = bit_count - width
+        let mask = (1u64 << width) - 1u64
+        let code = ((bit_buf >> shift) & mask).to_u32()
+        bit_count -= width
+        if bit_count > 0u32 {
+            bit_buf = bit_buf & ((1u64 << bit_count) - 1u64)
+        } else {
+            bit_buf = 0u64
+        }
+        if code == 257u32 {
+            done = true
+        } else if code == 256u32 {
+            next_code = 258u32
+            width = 9u32
+            prev = -1i32
+        } else if prev < 0i32 {
+            if code > 255u32 {
+                fail .BadLzw { at: pos }
+            }
+            if out.len() >= limit {
+                fail .LimitExceeded { limit }
+            }
+            out.push_byte(code.to_u8())
+            prev = code.to_i32()
+        } else {
+            let prev_u = prev.to_u32()
+            if code < next_code {
+                let first = lzw_emit(code, prefix, suffix, length, mut out, limit)?
+                if next_code < 4096u32 {
+                    prefix[next_code] = prev_u.to_u16()
+                    suffix[next_code] = first
+                    length[next_code] = length[prev_u] + 1u16
+                    next_code += 1u32
+                    if width < 12u32 && next_code + ec == (1u32 << width) {
+                        width += 1u32
+                    }
+                }
+                prev = code.to_i32()
+            } else if code == next_code && next_code < 4096u32 {
+                let first = lzw_emit(prev_u, prefix, suffix, length, mut out, limit)?
+                if out.len() >= limit {
+                    fail .LimitExceeded { limit }
+                }
+                out.push_byte(first)
+                prefix[next_code] = prev_u.to_u16()
+                suffix[next_code] = first
+                length[next_code] = length[prev_u] + 1u16
+                next_code += 1u32
+                if width < 12u32 && next_code + ec == (1u32 << width) {
+                    width += 1u32
+                }
+                prev = code.to_i32()
+            } else {
+                fail .BadLzw { at: pos }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// FlateDecode (zlib wrapper) via `std.compress.deflate`, bounded by `limit`.
+pub fn decode_flate(raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if raw.len() == 0u64 {
+        fail .Truncated { at: 0u64 }
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: limit,
+        max_blocks: 1_000_000u64,
+        size_hint: 0u64,
+    }
+    std.compress.deflate.inflate_zlib(raw, opts) catch {
+        std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.BlockLimit => fail .LimitExceeded { limit },
+        std.compress.deflate.Error.Truncated => fail .Truncated { at: raw.len() },
+        std.compress.deflate.Error.UnsupportedDictionary => fail .BadFlate { what: 2u8 },
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.ChecksumMismatch => fail .BadFlate { what: 1u8 },
+    }
+}
+
+/// DCTDecode bridge: decodes a complete JPEG stream with `image.jpeg_decode`.
+/// `scale` is in eighths (1, 2, 4, or 8) and returns straight RGBA8 pixels.
+pub fn decode_dct(raw: [u8], scale: u32) -> JpegImage fails { Error } {
+    if scale != 1u32 && scale != 2u32 && scale != 4u32 && scale != 8u32 {
+        fail .DctScale { scale }
+    }
+    if raw.len() < 4u64 || raw[0] != 0xFFu8 || raw[1] != 0xD8u8 {
+        fail .Dct { err: image.Error.Malformed }
+    }
+    let img = image.jpeg_decode(raw, image.Caps.default(), scale) catch {
+        e => fail .Dct { err: e },
+    }
+    let w = img.w
+    let h = img.h
+    let pixels = img.pixels
+    JpegImage { width: w, height: h, pixels: move pixels }
+}
+
+priv fn decode_stage(st: Stage, raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    match st.kind {
+        .Flate => {
+            let out = decode_flate(raw, limit)?
+            if st.parms.predictor == 1u64 {
+                out
+            } else {
+                apply_predictor(st.parms, out.view_of(), limit)?
+            }
+        },
+        .Lzw => {
+            let out = decode_lzw(raw, st.parms.early_change, limit)?
+            if st.parms.predictor == 1u64 {
+                out
+            } else {
+                apply_predictor(st.parms, out.view_of(), limit)?
+            }
+        },
+        .AsciiHex => decode_ascii_hex(raw, limit)?,
+        .Ascii85 => decode_ascii85(raw, limit)?,
+        .RunLength => decode_run_length(raw, limit)?,
+        _ => fail .UnsupportedFilter { kind: st.kind },
+    }
+}
+
+/// Applies a filter chain in order, each stage bounded by `limit` decoded bytes.
+/// Predictors are applied after Flate/LZW stages from the stage's `/DecodeParms`.
+pub fn decode_chain(stages: [Stage], raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if stages.len() > MAX_CHAIN {
+        fail .TooManyFilters { count: stages.len() }
+    }
+    if stages.len() == 0u64 {
+        if raw.len() > limit {
+            fail .LimitExceeded { limit }
+        }
+        return raw.to_vec()
+    }
+    let first = decode_stage(stages[0], raw, limit)?
+    let cur = move first
+    for i in 1u64..stages.len() {
+        let st = stages[i]
+        let next = decode_stage(st, cur.view_of(), limit)?
+        cur = move next
+    }
+    cur
+}

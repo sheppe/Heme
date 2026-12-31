@@ -1,0 +1,116 @@
+namespace heme.filters
+
+/// Byte range of an inline-image payload plus the offset just after its `EI`.
+@derive(Copy, Eq, Show)
+pub struct InlineImageRange {
+    pub payload_start: u64
+    pub payload_end: u64
+    pub next_pos: u64
+}
+
+/// Consumes the single separator whitespace after `ID` (CRLF counts as one).
+/// Tolerates a caller that already advanced past the separator.
+priv fn skip_inline_separator(content: [u8], after_id: u64) -> u64 {
+    let p = after_id
+    if p >= content.len() {
+        return p
+    }
+    let b = content[p]
+    if b == '\r' {
+        p += 1u64
+        if p < content.len() && content[p] == '\n' {
+            p += 1u64
+        }
+    } else if is_pdf_ws(b) {
+        p += 1u64
+    }
+    p
+}
+
+/// True when `after` is the end of input, PDF whitespace, or a PDF delimiter.
+priv fn ei_boundary(content: [u8], after: u64) -> bool {
+    if after >= content.len() {
+        return true
+    }
+    let b = content[after]
+    is_pdf_ws(b) || is_pdf_delim(b)
+}
+
+/// Rejects an `EI` candidate whose following content cannot start a PDF token
+/// (binary bytes, stray closers). Comments and whitespace are skipped.
+priv fn continuation_ok(content: [u8], from: u64) -> bool {
+    let n = content.len()
+    let p = from
+    while p < n {
+        let b = content[p]
+        if is_pdf_ws(b) {
+            p += 1u64
+        } else if b == '%' {
+            while p < n && content[p] != '\n' && content[p] != '\r' {
+                p += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    if p >= n {
+        return true
+    }
+    let b = content[p]
+    if b < 33u8 || b > 126u8 {
+        return false
+    }
+    if b == ')' || b == '>' || b == ']' || b == '}' {
+        return false
+    }
+    true
+}
+
+/// Finds the end of an inline image payload. `after_id` is the byte offset right
+/// after the `ID` operator; the separator whitespace after `ID` is skipped and not
+/// part of `payload_start`. The payload ends at the whitespace immediately before a
+/// whitespace-delimited `EI` whose continuation can start a content token, so `EI`
+/// bytes embedded in binary data are skipped. `next_pos` points just past `EI`.
+pub fn scan_inline_image(content: [u8], after_id: u64) -> InlineImageRange fails { Error } {
+    if after_id > content.len() {
+        fail .BadInline { at: after_id }
+    }
+    let start = skip_inline_separator(content, after_id)
+    let n = content.len()
+    let p = start
+    while p + 1u64 < n {
+        if content[p] == 'E' && content[p + 1u64] == 'I' && p > start && is_pdf_ws(content[p - 1u64]) {
+            let after = p + 2u64
+            if ei_boundary(content, after) && continuation_ok(content, after) {
+                return InlineImageRange { payload_start: start, payload_end: p - 1u64, next_pos: after }
+            }
+        }
+        p += 1u64
+    }
+    fail .BadInline { at: after_id }
+}
+
+/// Exact-length variant for unfiltered inline images whose byte length is known
+/// from `/W /H /BPC /CS`: the payload is exactly `payload_len` bytes, followed by
+/// whitespace + `EI` (with a valid boundary). Fails when the terminator is missing.
+pub fn scan_inline_image_known_length(content: [u8], after_id: u64, payload_len: u64) -> InlineImageRange fails { Error } {
+    if after_id > content.len() {
+        fail .BadInline { at: after_id }
+    }
+    let start = skip_inline_separator(content, after_id)
+    if payload_len > content.len() - start {
+        fail .BadInline { at: start }
+    }
+    let end = start + payload_len
+    if end >= content.len() || !is_pdf_ws(content[end]) {
+        fail .BadInline { at: end }
+    }
+    let p = skip_inline_separator(content, end)
+    if p + 2u64 > content.len() || content[p] != 'E' || content[p + 1u64] != 'I' {
+        fail .BadInline { at: p }
+    }
+    if !ei_boundary(content, p + 2u64) {
+        fail .BadInline { at: p }
+    }
+    InlineImageRange { payload_start: start, payload_end: end, next_pos: p + 2u64 }
+}
