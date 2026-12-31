@@ -64,6 +64,7 @@ Per WP: **engineer brief** (resume of the persistent session) + **tester accepta
 - **P1-R16** — `/Contents` array streams are joined with one `\n` between streams; cumulative content limit 134,217,728 bytes; over-limit → `fails`.
 - **P1-R17** — Missing MediaBox → `MissingMediaBox`; degenerate/reversed-normalizing boxes → `InvalidBox`; both are `fails` values, never traps.
 - **P1-R18** — Inline-image scanner: `scan_inline_image` (whitespace-delimited `EI` + token-continuation check) and `scan_inline_image_known_length` (whitespace then `EI`); the content tokenizer uses the known-length variant when the inline dict carries a length (`/L`, `/Length`), otherwise the heuristic; inherent ambiguity of embedded ` EI ` text is documented.
+- **P1-R19** — **R17 clarified** (closes tester finding V-1, P2): rectangles given in reversed corner order are **normalized via min/max** (standard PDF viewer rectangle interpretation; `[300 400 0 0]` → `Rect 0,0,300,400`); only zero-area/degenerate boxes fail `InvalidBox`. No code change; a committed test pinning reversed-order normalization is owed in the engineer's next round (small addendum, not a round of its own).
 
 ## Verification commands (gate)
 
