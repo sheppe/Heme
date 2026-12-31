@@ -1,0 +1,4 @@
+# Dev-only corpus/fixture tooling dependencies (not shipped with Heme).
+# Install locally with: python3 -m pip install -r tools/requirements.txt
+numpy>=2.0
+Pillow>=10.0
