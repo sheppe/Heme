@@ -19,13 +19,11 @@ JSON schema (see tools/fixtures/README.md):
   {
     "name": "paths-basic",
     "pages": 1,
-    "sizes": {"72": [[200,150]], "144": [[400,300]]},
-    "by_dpi": {
-      "72":  {"probes": [{"page":1,"x":10,"y":20,"rgb":[0,0,0],"tol":0}],
-              "checks": [{"type":"ink-bbox","page":1,"bbox":[x0,y0,x1,y1],"tol":2}]},
-      "144": {"probes": [...], "checks": [...]}
-    }
+    "size": {"72": [[200,150]], "144": [[400,300]]},
+    "probes": {"72": [{"page":1,"x":10,"y":20,"rgb":[0,0,0],"tol":0}], "144": [...]},
+    "checks": {"72": [{"type":"ink-bbox","page":1,"bbox":[x0,y0,x1,y1],"tol":2}], "144": [...]}
   }
+(The legacy `sizes` / `by_dpi` layout is also accepted if present.)
 
 Exit codes: 0 all pass; 1 fixture/check failure; 2 usage or missing binary.
 """
@@ -233,20 +231,26 @@ def check_fixture(heme: str, pdf: Path, exp: dict, dpis: list[int], goldens_dir:
     if pages < 1:
         result.fail(f"{tag}: expected JSON has invalid pages={pages}")
         return result
-    sizes = exp.get("sizes", {})
+    sizes = exp.get("size", exp.get("sizes", {}))
+    probes_root = exp.get("probes")
+    checks_root = exp.get("checks")
     by_dpi = exp.get("by_dpi", {})
     for dpi in dpis:
         dpi_key = str(dpi)
-        dpi_spec = by_dpi.get(dpi_key)
-        if dpi_spec is None:
-            result.fail(f"{tag}: expected JSON missing by_dpi[{dpi_key}]")
-            continue
+        if isinstance(probes_root, dict) and dpi_key in probes_root:
+            probes = probes_root.get(dpi_key, [])
+            checks = checks_root.get(dpi_key, []) if isinstance(checks_root, dict) else []
+        else:
+            dpi_spec = by_dpi.get(dpi_key)
+            if dpi_spec is None:
+                result.fail(f"{tag}: expected JSON missing probes[{dpi_key}]")
+                continue
+            probes = dpi_spec.get("probes", [])
+            checks = dpi_spec.get("checks", [])
         size_list = sizes.get(dpi_key)
         if not isinstance(size_list, list) or len(size_list) != pages:
-            result.fail(f"{tag}: expected JSON sizes[{dpi_key}] must list {pages} page sizes")
+            result.fail(f"{tag}: expected JSON size[{dpi_key}] must list {pages} page sizes")
             continue
-        probes = dpi_spec.get("probes", [])
-        checks = dpi_spec.get("checks", [])
         for page in range(1, pages + 1):
             ptag = f"{tag}@{dpi} p{page}"
             out_ppm = tmp / f"{tag}-{dpi}-p{page}.ppm"

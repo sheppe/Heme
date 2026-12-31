@@ -12,25 +12,40 @@ CLI:
   gen.py --check     regenerate into a temp dir and byte-compare with the tree
   gen.py --force     accepted for compatibility (default write already replaces)
 
-Determinism: no timestamps/dates, fixed ordering, fixed byte blobs, and a
-deterministic stored-block zlib encoder (no dependency on the zlib version's
-compression choices). The minimal 4-glyph CC0 TrueType font, the 64x64 baseline
-4:2:0 JPEG and the bare Type 1C CFF font are embedded as base64 constants.
+Determinism: no dates, fixed ordering, fixed byte blobs, and a deterministic
+stored-block zlib encoder (no dependency on the zlib version's compression
+choices). The minimal 4-glyph CC0 TrueType font, the 64x64 baseline 4:2:0 JPEG
+and the bare Type 1C CFF font are embedded as base64 constants.
 
-Expected JSON schema (see tools/fixtures/README.md for full details):
+Expected JSON schema (one file per fixture, expected/<name>.json):
   {
     "name": "<fixture>",
     "pages": 1,
-    "sizes": {"72": [[w,h], ...], "144": [[w,h], ...]},
-    "by_dpi": {
-      "72":  {"probes": [{"page":1,"x":..,"y":..,"rgb":[r,g,b],"tol":0}],
-              "checks": [{"type":"ink-bbox","page":1,"bbox":[x0,y0,x1,y1],"tol":2},
-                         {"type":"ink-fraction","page":1,"percent":12.0,"tol":1.0},
-                         {"type":"alpha-opaque","page":1}]},
-      "144": {"probes": [...], "checks": [...]}
+    "size": {"72": [[w,h], ...], "144": [[w,h], ...]},
+    "probes": {
+      "72":  [{"page": 1, "x": .., "y": .., "rgb": [r,g,b], "tol": 0}],
+      "144": [...]
+    },
+    "checks": {
+      "72":  [{"type": "ink-bbox", "page": 1, "bbox": [x0,y0,x1,y1], "tol": 2},
+              {"type": "ink-fraction", "page": 1, "percent": 12.0, "tol": 1.0},
+              {"type": "alpha-opaque", "page": 1}],
+      "144": [...]
     }
   }
-Probe coordinates are top-left pixel coordinates of the rendered page at that dpi.
+- `size[dpi]` lists [width, height] in pixels for pages 1..N (box x dpi/72;
+  CropBox used when present, swapped for /Rotate 90/270).
+- Probe x/y are top-left pixel coordinates of the rendered page at that dpi;
+  rgb is 8-bit and passes when every channel is within tol (default 0).
+- ink-bbox: ink = pixel with any channel < 247 (not within 8 of white); optional
+  "region": [x0,y0,x1,y1] scopes the bbox; bbox = [min_x,min_y,max_x,max_y] with
+  exclusive max edges; each edge within tol (default 4 at 72 dpi / 8 at 144 dpi;
+  the JSON states tol explicitly).
+- ink-fraction: ink share in percent within percent +/- tol pp (default 1.0).
+- alpha-opaque: render page as PNG and require alpha == 255 everywhere.
+- `--check` regenerates into a temp dir and byte-compares; it never writes the
+  repo. MANIFEST.sha256 paths are relative to tests/fixtures/ (sorted sha256 +
+  two spaces + path, sha256sum -c compatible from that directory).
 """
 
 from __future__ import annotations
@@ -457,11 +472,9 @@ def make_expected(name: str, doc: Doc, probes72: list, probes144: list, checks72
     return {
         "name": name,
         "pages": len(doc.page_nums),
-        "sizes": {"72": doc.sizes(72), "144": doc.sizes(144)},
-        "by_dpi": {
-            "72": {"probes": probes72, "checks": checks72},
-            "144": {"probes": probes144, "checks": checks144},
-        },
+        "size": {"72": doc.sizes(72), "144": doc.sizes(144)},
+        "probes": {"72": probes72, "144": probes144},
+        "checks": {"72": checks72, "144": checks144},
     }
 
 
@@ -860,7 +873,7 @@ def fx_images_inline():
     content += b"q 32 0 0 32 20 100 cm\n"
     content += (
         b"BI /W 16 /H 1 /BPC 8 /CS /RGB /F /Fl "
-        b"/DP << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 16 >> "
+        b"/DP << /P 15 /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 16 >> "
         b"/L " + str(len(flate_payload)).encode("ascii") + b" ID "
     )
     content += flate_payload + b"\nEI Q\n"
@@ -1722,7 +1735,8 @@ def build_tree(base: Path) -> list[tuple[str, bytes]]:
     manifest_lines = []
     for rel in sorted(files):
         digest = hashlib.sha256(files[rel]).hexdigest()
-        manifest_lines.append(f"{digest}  {rel}\n")
+        manifest_path = rel[len("tests/fixtures/"):]
+        manifest_lines.append(f"{digest}  {manifest_path}\n")
     manifest_rel = "tests/fixtures/MANIFEST.sha256"
     files[manifest_rel] = "".join(manifest_lines).encode("ascii")
     for rel, data in files.items():
