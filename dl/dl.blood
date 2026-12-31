@@ -40,7 +40,7 @@ namespace heme.dl
 pub const DL_VERSION: u64 = 1
 
 /// Upper bound on ops in one display list (hostile-stream guard in interp).
-pub const MAX_DL_OPS: u64 = 1_000_000
+pub const MAX_DL_OPS: u64 = 262_144
 
 pub const DL_MAGIC: [u8; 4] = b"HEDL"
 
@@ -414,6 +414,11 @@ pub fn encode(dl: DisplayList) -> Vec<u8> {
     out.into_vec()
 }
 
+/// Alias for `encode`: canonical serialization of a display list.
+pub fn serialize(dl: DisplayList) -> Vec<u8> {
+    encode(dl)
+}
+
 @derive(Copy)
 priv struct Reader {
     priv pos: u64
@@ -558,7 +563,12 @@ pub fn decode(data: [u8]) -> DisplayList fails { Error } {
     if count > MAX_DL_OPS {
         fail .LimitExceeded { limit: MAX_DL_OPS }
     }
-    let ops: Vec<Op> = Vec.with_capacity(count)
+    // Every op is at least a one-byte tag: reject impossible counts before
+    // reserving memory, and grow only as far as the input justifies.
+    if count > data.len() - r.pos {
+        fail .Truncated { at: r.pos }
+    }
+    let ops: Vec<Op> = Vec.with_capacity(std.num.min<u64>(count, 4096u64))
     for _ in 0u64..count {
         let tag = r.u8(data)?
         let op: Op = match tag {
